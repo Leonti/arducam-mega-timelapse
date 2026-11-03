@@ -7,6 +7,7 @@
 #include <PubSubClient.h>
 // #include <ArduinoHA.h>
 #include "Arducam_Mega.h"
+#include "hardware/watchdog.h"
 
 #include "debug.h"
 #include "photo_taker.h"
@@ -16,19 +17,19 @@
 #define MOSI_PIN 19
 #define SCK_PIN 18
 
-WiFiClientSecure wifiClientSecure;
+#define DEFAULT_SERVER_PORT 9090
+
 WiFiClient wifiClient;
+// Plain HTTP to the local timelapse server; separate from the MQTT connection
+WiFiClient serverClient;
 PubSubClient mqttClient("192.168.1.100", 1883, wifiClient);
-
-// Arducam_Mega needs to be modified to init SPI in `begin`
-Arducam_Mega arducam(CSN_PIN);
-
-HttpClient httpClient = HttpClient(wifiClientSecure, "cameras-s3-s3uploadbucket-f6yi0ntjqcfx.s3.ap-southeast-2.amazonaws.com", 443);
-HttpClient configApiClient = HttpClient(wifiClientSecure, "8d74vufyr9.execute-api.ap-southeast-2.amazonaws.com", 443);
 
 Debug debug = Debug(mqttClient);
 
-PhotoTaker photoTaker = PhotoTaker(arducam, configApiClient, httpClient, debug);
+// Created in setup(): the Arducam_Mega constructor starts SPI, and changing SPI pins
+// after that panics, so it has to run after the pins are configured.
+Arducam_Mega* arducam = nullptr;
+PhotoTaker* photoTaker = nullptr;
 
 void initWiFi() {
 
@@ -60,8 +61,17 @@ uint8_t buffer[255];
 bool mqttReconnect() {
   Serial.println("Attempting MQTT connection...");
   // Attempt to connect
-  if (mqttClient.connect(String(photoTaker.getCameraId()).c_str(), "mqtt", "mqtt")) {
+  if (mqttClient.connect(String(photoTaker->getCameraId()).c_str(), "mqtt", "mqtt")) {
     debug.debug("MQTT Connected");
+
+    static bool bootReported = false;
+    if (!bootReported) {
+      bootReported = true;
+      sprintf(debug.debugBuffer, "Booted%s, camera sensor id 0x%02X",
+              watchdog_caused_reboot() ? " after watchdog reset" : "",
+              arducam->getCameraInstance()->cameraId);
+      debug.debug(debug.debugBuffer);
+    }
   }
 
   return mqttClient.connected();
@@ -78,27 +88,29 @@ void setup() {
     Serial.println("Failed to set up filesystem!\n");
   }
 
-  wifiClientSecure.setNoDelay(true);
-  wifiClientSecure.setSync(true);
-  wifiClientSecure.setInsecure();
-
   initWiFi();
 
   SPI.setRX(MISO_PIN);
   SPI.setTX(MOSI_PIN);
   SPI.setSCK(SCK_PIN);
   SPI.setCS(CSN_PIN);
-  SPI.begin();
 
   Serial.println("Setting up camera");
 
-  if (arducam.begin() != CAM_ERR_SUCCESS) {
+  arducam = new Arducam_Mega(CSN_PIN); // also calls SPI.begin()
+  // The library never initialises this flag, and takePicture() returns before the
+  // capture finishes if it happens to be 1
+  arducam->getCameraInstance()->lowPowerMode = CAM_POWER_MODE_NORMAL;
+  photoTaker = new PhotoTaker(*arducam, serverClient, debug);
+
+  if (arducam->begin() != CAM_ERR_SUCCESS) {
     Serial.println("Failed to initialise Camera");
   } else {
     Serial.println("Initialised Camera");
   }
 
-  Serial.println(arducam.getCameraInstance()->myCameraInfo.cameraId);
+  Serial.println(arducam->getCameraInstance()->myCameraInfo.cameraId);
+  Serial.printf("Sensor id: 0x%02X\n", arducam->getCameraInstance()->cameraId);
 
   Serial.println("Camera is set up");
 
@@ -106,10 +118,29 @@ void setup() {
   if (!cameraConfig) {
       Serial.println("Failed to open camera config file");
   }
+  // Line 1: camera id, line 2: IP address of the timelapse server, line 3: server port (optional)
   String cameraId = cameraConfig.readStringUntil('\n');
-  String apiKey = cameraConfig.readStringUntil('\n');
+  String serverIp = cameraConfig.readStringUntil('\n');
+  String serverPort = cameraConfig.readStringUntil('\n');
+  cameraId.trim();
+  serverIp.trim();
+  serverPort.trim();
 
-  photoTaker.begin(cameraId.c_str(), apiKey.c_str());
+  // The camera's key for the timelapse server, sent with every request. Without it the
+  // server answers 401; it's still started so the problem shows up in the debug log.
+  File keyFile = LittleFS.open("/key", "r");
+  String key = keyFile ? keyFile.readStringUntil('\n') : String();
+  key.trim();
+  if (key.length() == 0) {
+    Serial.println("Missing camera key file /key");
+  }
+
+  long port = serverPort.length() > 0 ? serverPort.toInt() : DEFAULT_SERVER_PORT;
+  if (port < 1 || port > 65535) {
+    Serial.printf("Invalid server port '%s' in camera config file\n", serverPort.c_str());
+  } else if (!photoTaker->begin(cameraId.c_str(), serverIp.c_str(), port, key.c_str())) {
+    Serial.printf("Invalid server IP '%s' in camera config file\n", serverIp.c_str());
+  }
 
   debug.begin(String("camera-" + cameraId + "/debug").c_str());
 }
@@ -162,5 +193,5 @@ void loop() {
   }
 
   mqttClient.loop();
-  photoTaker.loop();
+  photoTaker->loop();
 }

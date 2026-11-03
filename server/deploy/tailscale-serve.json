@@ -1,0 +1,7 @@
+{
+  "TCP": {
+    "9090": {
+      "TCPForward": "timelapse-server:9090"
+    }
+  }
+}

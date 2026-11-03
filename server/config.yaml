@@ -1,0 +1,37 @@
+# Camera settings served to each Pico at GET /config/<cameraId>.
+#
+# `default` must define every setting. Entries under `cameras` only need the
+# settings that differ from the default; unknown keys are rejected.
+# Values are passed to the Arducam Mega library as-is.
+
+default:
+  # A photo is taken once per interval, aligned to UTC wall-clock minutes.
+  intervalMinutes: 1
+  # The camera is powered down between photos and its auto exposure starts over on each
+  # wake-up. In dim light it needs several seconds to brighten the image; if photos come
+  # out too dark at dusk or at night, increase this (max 30).
+  exposureSettleSeconds: 5
+  autoExposure: 1         # 1 = on, 0 = use absoluteExposure
+  absoluteExposure: 0
+  autoFocus: 1            # 0 off, 1 focus once before each photo, 2 continuous
+  autoISOSensitive: 1     # 1 = on, 0 = use ISOSensitivity
+  ISOSensitivity: 0
+  autoWhiteBalance: 1     # 1 = on, 0 = use autoWhiteBalanceMode
+  autoWhiteBalanceMode: 0 # 0 auto, 1 sunny, 2 office, 3 cloudy, 4 home
+  # Levels use the library's encoding: 0 = default, 1/3/5/7 = +1..+4, 2/4/6/8 = -1..-4
+  brightness: 0           # 0-8
+  contrast: 0             # 0-6
+  EV: 0                   # 0-6
+  saturation: 0           # 0-6
+  sharpness: 0            # 0-8, 0 = auto
+
+cameras: {}
+  # indoor-plants:
+  #   intervalMinutes: 5
+  #   brightness: 1
+
+# SHA-256 of the key every camera sends with its requests, see src/camera_key.rs. The key
+# itself goes in each camera's firmware/data/key file. To replace it, run
+#   docker compose run --rm timelapse-server timelapse-server gen-camera-key
+# and update this line and every camera's key file.
+cameraKey: 'sha256:3bc0d29b60fae9da56c3d2fd24364f73304c04e38f185759a0c64dc22885c0cf'

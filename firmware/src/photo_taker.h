@@ -5,11 +5,24 @@
 #include <ArduinoHttpClient.h>
 #include "Arducam_Mega.h"
 
-#define  BUFFER_SIZE  1024
+// Image data is read from the camera and written to the socket in chunks of this size, one
+// chunk per loop(). Kept small so a slow WiFi link can't block loop() past the 8.3s watchdog.
+#define  BUFFER_SIZE  4096
+
+// Values of `autoFocus` in the server's camera config
+#define AUTO_FOCUS_OFF         0
+#define AUTO_FOCUS_SINGLE      1 // focus once before each photo
+#define AUTO_FOCUS_CONTINUOUS  2
+
+// getAutoFocusSta() value once the lens is in focus
+#define FOCUS_FINISHED     0x10
+// How long to wait for focus after configureCamera() before taking the photo anyway
+#define FOCUS_TIMEOUT_MS   7000
 
 struct CameraConfig {
+  uint32_t exposureSettleSeconds; // time auto exposure gets to adjust before the photo
   uint8_t autoExposure;
-  uint8_t autoFocus; // 0-4
+  uint8_t autoFocus; // AUTO_FOCUS_*
   uint8_t autoISOSensitive;
   uint8_t autoWhiteBalance;
   uint8_t autoWhiteBalanceMode; // 0-4 auto,sunny,office,cloudy,home
@@ -24,7 +37,6 @@ struct CameraConfig {
 
 struct ServerResponse {
   bool takePicture;
-  char uploadUrl[3000];
   CameraConfig config;
 };
 
@@ -39,19 +51,20 @@ enum PICTURE_STATE {
 
 class PhotoTaker {
 public:
-  PhotoTaker(Arducam_Mega& arducam, HttpClient& configApiClient, HttpClient& uploadClient, Debug& debug);
-  bool begin(const char* cameraId, const char* apiKey);
+  PhotoTaker(Arducam_Mega& arducam, Client& client, Debug& debug);
+  bool begin(const char* cameraId, const char* serverIp, uint16_t serverPort, const char* key);
   void loop();
   char* getCameraId();
 
 private:
   char cameraId[20];
-  char apiKey[40];
+  // "Bearer <key>": the server's keys are 64 hex digits
+  char authorization[80];
   uint8_t imageBuff[BUFFER_SIZE] = {0};
   unsigned long lastConfigCheck = 0;
   Debug* debug;
-  HttpClient* configApiClient;
-  HttpClient* uploadClient;
+  Client* client;
+  HttpClient* httpClient = nullptr;
   Arducam_Mega* arducam;
   ServerResponse serverResponse;
   bool getPhotoConfig();
@@ -63,6 +76,10 @@ private:
   uint32_t bytesUploaded;
   int bufferPosition;
   uint32_t lastUploadUpdate;
+  uint32_t lastFocusCheck = 0;
+  bool focusDone = false;
+  bool wifiDisconnectLogged = false;
+  bool waitingForFocus(uint32_t now);
   bool takePicture();
   bool startUpload();
   bool continueUpload();

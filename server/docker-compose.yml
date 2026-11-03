@@ -1,0 +1,54 @@
+services:
+  timelapse-server:
+    build: .
+    restart: unless-stopped
+    # Run as a regular user so uploaded files aren't owned by root on the host.
+    # The host uploads directory must exist and be writable by this user.
+    user: "1000:1000"
+    ports:
+      # The cameras upload straight to this port on the LAN; browsers use
+      # PUBLIC_URL, through the tailscale container below.
+      - "9090:9090"
+    environment:
+      RUST_LOG: info
+      # Browser login through Authelia, see src/auth.rs. The client is
+      # registered in Authelia's configuration.yml with PUBLIC_URL's
+      # /auth/callback as its redirect URI, so they have to change together.
+      OIDC_ISSUER_URL: https://auth.leonti.dev
+      OIDC_CLIENT_ID: timelapse
+      OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      PUBLIC_URL: ${PUBLIC_URL:-https://timelapse.leonti.dev}
+    secrets:
+      - oidc_client_secret
+    volumes:
+      - ${UPLOADS_DIR:-./uploads}:/uploads
+      - ./config.yaml:/config/config.yaml:ro
+
+  # Joins the tailnet as its own node so the VPS's nginx can reach the viewer
+  # (see deploy/nginx-timelapse.conf), as Authelia's setup does. A plain TCP
+  # forward, so the headers nginx sets arrive untouched. Userspace networking
+  # (the image default) needs no /dev/net/tun or NET_ADMIN.
+  tailscale:
+    image: docker.io/tailscale/tailscale:latest
+    restart: unless-stopped
+    depends_on:
+      - timelapse-server
+    environment:
+      # The tailnet name, so the VPS reaches this at <TS_HOSTNAME>.<tailnet>.ts.net.
+      TS_HOSTNAME: ${TS_HOSTNAME:-timelapse}
+      # Only needed for the first login; the node identity then lives in the
+      # tailscale-state volume.
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+    mem_limit: 128m
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./deploy/tailscale-serve.json:/config/serve.json:ro
+
+secrets:
+  oidc_client_secret:
+    file: ./secrets/oidc_client_secret
+
+volumes:
+  tailscale-state:
