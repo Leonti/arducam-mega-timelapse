@@ -32,11 +32,12 @@ services:
 
   # Joins the tailnet as its own node so the VPS's nginx can reach the viewer
   # (see selfhosting-iac's vps/nginx/sites-available/timelapse), as Authelia's
-  # setup does. A plain TCP
-  # forward, so the headers nginx sets arrive untouched. Userspace networking
-  # (the image default) needs no /dev/net/tun or NET_ADMIN.
+  # setup does. A plain TCP forward, so the headers nginx sets arrive
+  # untouched. Userspace networking (the image default) needs no /dev/net/tun
+  # or NET_ADMIN.
   tailscale:
-    image: docker.io/tailscale/tailscale:latest
+    # A specific version, so a deploy upgrades it only when this line changes.
+    image: docker.io/tailscale/tailscale:v1.104.7
     restart: unless-stopped
     depends_on:
       - timelapse-server
