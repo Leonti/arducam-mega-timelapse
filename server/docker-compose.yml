@@ -1,3 +1,9 @@
+# Pinned so the containers and the tailscale-state volume keep their names
+# whatever this folder is called. "server" is the name the project had when it
+# was named after this folder, which the server_tailscale-state volume (the
+# tailnet node's identity) still carries.
+name: server
+
 services:
   timelapse-server:
     build: .

@@ -66,8 +66,9 @@ UPLOADS_DIR=./uploads docker compose up --build timelapse-server
 To move the server to another machine, copy the photos and the `server_tailscale-state`
 volume with the containers stopped on both sides. The volume copy is
 `docker run --rm -v server_tailscale-state:/src:ro alpine tar -C /src -cf - .`, piped into
-the same with `tar -C /dst -xpf -` on the other side. The compose project is named after
-the `server` folder, so keep that name. Then point the cameras at the new IP.
+the same with `tar -C /dst -xpf -` on the other side. The compose project name is pinned to
+`server` (`name:` in [server/docker-compose.yml](server/docker-compose.yml)), so the volume
+names don't depend on the folder name. Then point the cameras at the new IP.
 
 ### VPS nginx
 
