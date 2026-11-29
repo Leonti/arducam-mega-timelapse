@@ -10,8 +10,8 @@ on a schedule and uploads them over WiFi to a small server on the local network,
 
 ## The server
 
-The server runs on the home server `leonti@192.168.1.154` (`~/arducam-mega-timelapse`,
-next to `photo-viewer-service`). The cameras upload to its port 9090 on the LAN. Photos are
+The server runs on the home server `leonti@192.168.1.154`
+(`~/services/arducam-mega-timelapse`, next to `photo-viewer-service`). The cameras upload to its port 9090 on the LAN. Photos are
 saved to `~/timelapse-photos` there (`UPLOADS_DIR` in `server/.env`) as
 `<cameraId>/<year>/<month>/<day>/<hour>/<minute>.jpg` (UTC).
 
@@ -21,42 +21,34 @@ over Tailscale:
 
 ```
 browser ──https──> VPS nginx ──tailnet──> tailscale container ──> timelapse-server:9090
-          (server/deploy/nginx-timelapse.conf)    (server/deploy/tailscale-serve.json)
+                                          (server/deploy/tailscale-serve.json)
 ```
 
 See [server/README.md](server/README.md) for the API and environment variables.
 
 ### Deploying
 
-Edit the code here, then run:
+The home server and the VPS are deployed from
+[selfhosting-iac](https://github.com/Leonti/selfhosting-iac). To deploy a change, push it
+here, then put the commit's SHA in selfhosting-iac's `t420/services.yaml` and push that.
+Within a minute the home server checks the commit out in `~/services/arducam-mega-timelapse`
+and restarts the `arducam-mega-timelapse` systemd user unit, which runs
+`docker compose up --build -d --force-recreate` in `server/`, so `timelapse.leonti.dev` runs
+the new version once it finishes. The image is built on the server (see selfhosting-iac's
+[t420/README.md](https://github.com/Leonti/selfhosting-iac/blob/main/t420/README.md)).
 
-```sh
-./deploy.sh
-```
-
-It copies the repository to the home server and restarts the `timelapse-server` systemd
-user unit there ([server/deploy/timelapse-server.service](server/deploy/timelapse-server.service)),
-which runs `docker compose up --build -d --force-recreate` in `server/`, so
-`timelapse.leonti.dev` runs the new version once it finishes. The image is built on the
-server. The unit also brings the server up when the machine boots: `deploy.sh` installs and
-enables it, and enables lingering for the user so it starts without a login.
-
-- **What it copies:** everything git tracks, plus the gitignored `server/.env` and
-  `server/secrets/`.
-- **What stays here:** build output (`server/target`, `firmware/.pio`), the firmware's
-  `firmware/data/` and any local `server/uploads`.
-- **Server-only state:** files deleted here are deleted on the server too. The photos and
-  the tailnet node's identity (volume `server_tailscale-state`) live only on the server, and
-  `deploy.sh` doesn't touch them.
-
-Use `DEPLOY_HOST` and `DEPLOY_DIR` to deploy somewhere else.
+- **What's in the checkout:** what git tracks at that commit. Local edits on the server are
+  discarded at the next deploy.
+- **Server-only state:** the gitignored `server/.env` and `server/secrets/`, put in place by
+  hand, the photos, and the tailnet node's identity (volume `server_tailscale-state`). A
+  deploy doesn't touch them.
 
 Check it on the server:
 
 ```sh
 ssh leonti@192.168.1.154
-systemctl --user status timelapse-server   # journalctl --user -u timelapse-server for its output
-cd arducam-mega-timelapse/server
+systemctl --user status arducam-mega-timelapse   # journalctl --user -u arducam-mega-timelapse for its output
+cd services/arducam-mega-timelapse/server
 docker compose logs -f
 curl http://localhost:9090/config/test-camera   # 401 without the camera key
 ```
@@ -79,36 +71,15 @@ the `server` folder, so keep that name. Then point the cameras at the new IP.
 
 ### VPS nginx
 
-[server/deploy/nginx-timelapse.conf](server/deploy/nginx-timelapse.conf) is the
-`timelapse.leonti.dev` site on the VPS (`root@209.38.23.138`). It sits next to `auth`,
-`photos` and `owntracks`: each site is a file in `/etc/nginx/sites-available` symlinked
-into `sites-enabled`, with its own certbot certificate (webroot `/var/www/html`, served by
-the default port-80 site). It returns 404 for `/config/` and `/upload/`, since only the
-cameras use those, over the LAN.
+The `timelapse.leonti.dev` site is selfhosting-iac's
+`vps/nginx/sites-available/timelapse/`, which the VPS installs, with its certificate, within a
+minute of a push (see selfhosting-iac's
+[vps/README.md](https://github.com/Leonti/selfhosting-iac/blob/main/vps/README.md)). It returns
+404 for `/config/` and `/upload/`, since only the cameras use those, over the LAN.
 
 nginx proxies to `timelapse.tail9994d6.ts.net` (the `set $timelapse` line). Moving the
 server to another home machine doesn't change that, as long as the tailscale state moves
 with it. If `TS_HOSTNAME` changes, update that line.
-
-First install. `timelapse.leonti.dev`'s DNS A record must already point to the VPS:
-
-```sh
-# 1. Certificate first: `nginx -t` fails while the site's cert files are missing.
-ssh root@209.38.23.138 'certbot certonly --webroot -w /var/www/html -d timelapse.leonti.dev \
-  --key-type ecdsa --deploy-hook "systemctl reload nginx"'
-# 2. Install and enable the site. It only reloads if the config test passes, so a
-#    mistake can't take down the other sites.
-scp server/deploy/nginx-timelapse.conf root@209.38.23.138:/etc/nginx/sites-available/timelapse
-ssh root@209.38.23.138 'ln -s /etc/nginx/sites-available/timelapse /etc/nginx/sites-enabled/timelapse \
-  && nginx -t && systemctl reload nginx'
-```
-
-After changing the file:
-
-```sh
-scp server/deploy/nginx-timelapse.conf root@209.38.23.138:/etc/nginx/sites-available/timelapse
-ssh root@209.38.23.138 'nginx -t && systemctl reload nginx'
-```
 
 certbot renews the certificate on its own and reloads nginx afterwards.
 

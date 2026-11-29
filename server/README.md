@@ -67,13 +67,13 @@ tailnet, like `auth.leonti.dev` does:
 - The `tailscale` service in [docker-compose.yml](docker-compose.yml) joins the tailnet as
   `TS_HOSTNAME` (set it and `TS_AUTHKEY` in `.env`, gitignored) and forwards its port 9090
   to the server ([deploy/tailscale-serve.json](deploy/tailscale-serve.json)).
-- [deploy/nginx-timelapse.conf](deploy/nginx-timelapse.conf) is the VPS site. It doesn't
-  pass on `/config/` and `/upload/`: the cameras use port 9090 on the LAN. To install it, see
-  "VPS nginx" in the [top-level README](../README.md#vps-nginx).
+- The VPS site is in selfhosting-iac (see "VPS nginx" in the
+  [top-level README](../README.md#vps-nginx)). It doesn't pass on `/config/` and `/upload/`:
+  the cameras use port 9090 on the LAN.
 
 ## Running
 
-It runs on the home server, deployed with `../deploy.sh`. For that, and for running it
+It runs on the home server, deployed from selfhosting-iac. For that, and for running it
 locally, see "Deploying" in the [top-level README](../README.md#deploying).
 
 Photos go to `./uploads` by default. `UPLOADS_DIR` in the environment or in `.env` stores
