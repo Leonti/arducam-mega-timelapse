@@ -6,13 +6,18 @@
 #include "Arducam_Mega.h"
 
 // Image data is read from the camera and written to the socket in chunks of this size, one
-// chunk per loop(). Kept small so a slow WiFi link can't block loop() past the 8.3s watchdog.
+// chunk per loop(). Kept small so a slow WiFi link can't block loop() past the watchdog.
 #define  BUFFER_SIZE  4096
 
 // Values of `autoFocus` in the server's camera config
 #define AUTO_FOCUS_OFF         0
 #define AUTO_FOCUS_SINGLE      1 // focus once before each photo
 #define AUTO_FOCUS_CONTINUOUS  2
+
+// How often loop() looks for a camera that isn't connected
+#define CAMERA_CHECK_MS    5000
+// How long a camera gets to answer after a reset before it counts as missing
+#define CAMERA_RESET_TIMEOUT_MS 1000
 
 // getAutoFocusSta() value once the lens is in focus
 #define FOCUS_FINISHED     0x10
@@ -43,21 +48,36 @@ struct ServerResponse {
 enum PICTURE_STATE {
   IDLE,
   PHOTO_CONFIG_UPDATED,
+  CAMERA_WAKING, // reset sent, waiting for the camera to answer
   CAMERA_RESET,
   CAMERA_CONFIGURED,
   PICTURE_TAKEN,
   UPLOAD_STARTED,
 };
 
+// Takes a photo with one camera whenever the server says one is due, and uploads it.
+//
+// The camera can be unplugged and plugged back in at any time. The camera library waits for
+// the camera without a timeout, so it would hang on a missing camera: before each step that
+// talks to the camera, loop() checks that it answers. A missing camera is looked for every
+// CAMERA_CHECK_MS, and only takes photos once it's found.
 class PhotoTaker {
 public:
-  PhotoTaker(Arducam_Mega& arducam, Client& client, Debug& debug);
-  bool begin(const char* cameraId, const char* serverIp, uint16_t serverPort, const char* key);
+  PhotoTaker(const char* cameraId, Arducam_Mega& arducam, Client& client, Debug& debug);
+  bool begin(const char* serverIp, uint16_t serverPort, const char* key);
   void loop();
   char* getCameraId();
+  bool isCameraConnected();
+  // True while a photo is being sent, one chunk per loop()
+  bool isUploading();
+  // True from when the server asks for a photo until it's uploaded or has failed
+  bool isTakingPhoto();
+  // True while taking a photo or looking for the camera: either way, the camera may be
+  // awake. Other cameras wait until this is false.
+  bool isBusy();
 
 private:
-  char cameraId[20];
+  char cameraId[20] = "";
   // "Bearer <key>": the server's keys are 64 hex digits
   char authorization[80];
   uint8_t imageBuff[BUFFER_SIZE] = {0};
@@ -67,11 +87,25 @@ private:
   HttpClient* httpClient = nullptr;
   Arducam_Mega* arducam;
   ServerResponse serverResponse;
+  bool cameraConnected = false;
+  // While the camera is missing: a reset has been sent and loop() waits for an answer
+  bool connecting = false;
+  unsigned long resetStarted = 0;
+  // When the camera was last looked for and not found
+  unsigned long lastCameraCheck = 0;
+  // Whether the current outage has been logged
+  bool cameraMissingLogged = false;
+  // A debug message, starting with the camera ID: a board can have two cameras
+  void log(const char* format, ...) __attribute__((format(printf, 2, 3)));
+  void connectLoop(unsigned long now);
+  void startCameraReset();
+  bool cameraAnswers();
+  void cameraLost();
   bool getPhotoConfig();
   void resetCamera();
   void configureCamera();
   PICTURE_STATE state = IDLE;
-  uint32_t lastStateChange;
+  uint32_t lastStateChange = 0;
   uint32_t pictureLength;
   uint32_t bytesUploaded;
   int bufferPosition;

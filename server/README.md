@@ -1,6 +1,6 @@
 # Timelapse server
 
-Receives photos from the Pico cameras over plain HTTP and tells each camera when to take one.
+Receives photos from the cameras over plain HTTP and tells each camera when to take one.
 
 ## Endpoints
 
@@ -61,24 +61,23 @@ logging back in is just a redirect.
 
 ## Public address
 
-`https://timelapse.leonti.dev` is the VPS's nginx, which reaches this machine over the
+`https://timelapse.leonti.dev` is the VPS's nginx, which reaches the home server over the
 tailnet, like `auth.leonti.dev` does:
 
 - The `tailscale` service in [docker-compose.yml](docker-compose.yml) joins the tailnet as
   `TS_HOSTNAME` (set it and `TS_AUTHKEY` in `.env`, gitignored) and forwards its port 9090
   to the server ([deploy/tailscale-serve.json](deploy/tailscale-serve.json)).
 - [deploy/nginx-timelapse.conf](deploy/nginx-timelapse.conf) is the VPS site. It doesn't
-  pass on `/config/` and `/upload/`: the cameras use port 9090 on the LAN.
+  pass on `/config/` and `/upload/`: the cameras use port 9090 on the LAN. To install it, see
+  "VPS nginx" in the [top-level README](../README.md#vps-nginx).
 
 ## Running
 
-```sh
-mkdir -p uploads   # must exist and be writable by UID 1000 before the first start
-docker compose up -d --build
-```
+It runs on the home server, deployed with `../deploy.sh`. For that, and for running it
+locally, see "Deploying" in the [top-level README](../README.md#deploying).
 
-Photos go to `./uploads` by default. Set `UPLOADS_DIR` in the environment or in a `.env`
-file next to `docker-compose.yml` to store them elsewhere on the host.
+Photos go to `./uploads` by default. `UPLOADS_DIR` in the environment or in `.env` stores
+them elsewhere on the host: `.env` sets it to the home server's `~/timelapse-photos`.
 
 Each camera reads the server address from the `/camera` file on its filesystem: line 1 is the
 camera ID, line 2 the server IP, and line 3 the port (optional, defaults to 9090).

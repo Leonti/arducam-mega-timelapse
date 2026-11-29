@@ -1,0 +1,29 @@
+# Runs the compose stack in server/ and brings it back up at boot. A systemd
+# user unit, run by the user that owns the checkout: deploy.sh installs it to
+# ~/.config/systemd/user, enables lingering so it starts at boot rather than at
+# that user's first login, and restarts it on every deploy.
+#
+#   systemctl --user status timelapse-server
+#   journalctl --user -u timelapse-server    # compose's output
+#
+# A user unit can't be ordered after docker.service; docker.socket starts
+# Docker when compose first connects.
+#
+# There's no ExecStop, so stopping the unit leaves the containers running
+# (`docker compose down` stops them). With one, every restart would take the
+# server down for the whole image build.
+
+[Unit]
+Description=Timelapse server (docker compose)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# deploy.sh rewrites this when DEPLOY_DIR isn't the default.
+WorkingDirectory=%h/arducam-mega-timelapse/server
+# --force-recreate as well, so config.yaml (a bind mount) is reread even when
+# the image didn't change.
+ExecStart=/usr/bin/docker compose up --build -d --force-recreate --remove-orphans
+
+[Install]
+WantedBy=default.target

@@ -1,41 +1,116 @@
 # Arducam Mega timelapse
 
-A Raspberry Pi Pico W with an Arducam Mega camera takes photos on a schedule and uploads them
-over WiFi to a small server on the local network.
+A Raspberry Pi Pico W or a Waveshare ESP32-S3-Zero with an Arducam Mega camera takes photos
+on a schedule and uploads them over WiFi to a small server on the local network,
+`192.168.1.154`.
 
 - [server/](server/): Rust HTTP server that stores the photos and tells each camera when to
   take one and with which settings.
-- [firmware/](firmware/): PlatformIO project for the Pico W.
+- [firmware/](firmware/): PlatformIO project for the Pico W and the ESP32-S3-Zero.
 
-## Starting the server
+## The server
 
-Requires Docker with the Compose plugin.
+The server runs on the home server `leonti@192.168.1.154` (`~/arducam-mega-timelapse`,
+next to `photo-viewer-service`). The cameras upload to its port 9090 on the LAN. Photos are
+saved to `~/timelapse-photos` there (`UPLOADS_DIR` in `server/.env`) as
+`<cameraId>/<year>/<month>/<day>/<hour>/<minute>.jpg` (UTC).
+
+Open <https://timelapse.leonti.dev/> in a browser and log in through Authelia to browse the
+photos by camera, day and hour. That address is nginx on the VPS, which reaches the server
+over Tailscale:
+
+```
+browser ──https──> VPS nginx ──tailnet──> tailscale container ──> timelapse-server:9090
+          (server/deploy/nginx-timelapse.conf)    (server/deploy/tailscale-serve.json)
+```
+
+See [server/README.md](server/README.md) for the API and environment variables.
+
+### Deploying
+
+Edit the code here, then run:
+
+```sh
+./deploy.sh
+```
+
+It copies the repository to the home server and restarts the `timelapse-server` systemd
+user unit there ([server/deploy/timelapse-server.service](server/deploy/timelapse-server.service)),
+which runs `docker compose up --build -d --force-recreate` in `server/`, so
+`timelapse.leonti.dev` runs the new version once it finishes. The image is built on the
+server. The unit also brings the server up when the machine boots: `deploy.sh` installs and
+enables it, and enables lingering for the user so it starts without a login.
+
+- **What it copies:** everything git tracks, plus the gitignored `server/.env` and
+  `server/secrets/`.
+- **What stays here:** build output (`server/target`, `firmware/.pio`), the firmware's
+  `firmware/data/` and any local `server/uploads`.
+- **Server-only state:** files deleted here are deleted on the server too. The photos and
+  the tailnet node's identity (volume `server_tailscale-state`) live only on the server, and
+  `deploy.sh` doesn't touch them.
+
+Use `DEPLOY_HOST` and `DEPLOY_DIR` to deploy somewhere else.
+
+Check it on the server:
+
+```sh
+ssh leonti@192.168.1.154
+systemctl --user status timelapse-server   # journalctl --user -u timelapse-server for its output
+cd arducam-mega-timelapse/server
+docker compose logs -f
+curl http://localhost:9090/config/test-camera   # 401 without the camera key
+```
+
+Don't run the full compose stack anywhere else. A second `tailscale` container with the
+same state would fight the server for the `timelapse` name. To try the server locally, start
+just the server with local photos:
 
 ```sh
 cd server
 mkdir -p uploads   # must exist and be writable by UID 1000 before the first start
-docker compose up --build
+UPLOADS_DIR=./uploads docker compose up --build timelapse-server
 ```
 
-The server listens on port 9090 and saves photos to `server/uploads/` as
-`<cameraId>/<year>/<month>/<day>/<hour>/<minute>.jpg` (UTC).
+To move the server to another machine, copy the photos and the `server_tailscale-state`
+volume with the containers stopped on both sides. The volume copy is
+`docker run --rm -v server_tailscale-state:/src:ro alpine tar -C /src -cf - .`, piped into
+the same with `tar -C /dst -xpf -` on the other side. The compose project is named after
+the `server` folder, so keep that name. Then point the cameras at the new IP.
 
-- To store photos somewhere else, set `UPLOADS_DIR` in the environment or in `server/.env`,
-  for example `UPLOADS_DIR=/mnt/storage/timelapse`.
-- To use a different host port, change the left side of `ports:` in
-  [docker-compose.yml](server/docker-compose.yml), e.g. `"9191:9090"`.
+### VPS nginx
 
-Check it's running:
+[server/deploy/nginx-timelapse.conf](server/deploy/nginx-timelapse.conf) is the
+`timelapse.leonti.dev` site on the VPS (`root@209.38.23.138`). It sits next to `auth`,
+`photos` and `owntracks`: each site is a file in `/etc/nginx/sites-available` symlinked
+into `sites-enabled`, with its own certbot certificate (webroot `/var/www/html`, served by
+the default port-80 site). It returns 404 for `/config/` and `/upload/`, since only the
+cameras use those, over the LAN.
+
+nginx proxies to `timelapse.tail9994d6.ts.net` (the `set $timelapse` line). Moving the
+server to another home machine doesn't change that, as long as the tailscale state moves
+with it. If `TS_HOSTNAME` changes, update that line.
+
+First install. `timelapse.leonti.dev`'s DNS A record must already point to the VPS:
 
 ```sh
-curl http://localhost:9090/config/test-camera
-docker compose logs -f
+# 1. Certificate first: `nginx -t` fails while the site's cert files are missing.
+ssh root@209.38.23.138 'certbot certonly --webroot -w /var/www/html -d timelapse.leonti.dev \
+  --key-type ecdsa --deploy-hook "systemctl reload nginx"'
+# 2. Install and enable the site. It only reloads if the config test passes, so a
+#    mistake can't take down the other sites.
+scp server/deploy/nginx-timelapse.conf root@209.38.23.138:/etc/nginx/sites-available/timelapse
+ssh root@209.38.23.138 'ln -s /etc/nginx/sites-available/timelapse /etc/nginx/sites-enabled/timelapse \
+  && nginx -t && systemctl reload nginx'
 ```
 
-Open <https://timelapse.leonti.dev/> in a browser and log in through Authelia to browse the photos by
-camera, day and hour.
+After changing the file:
 
-See [server/README.md](server/README.md) for the API and environment variables.
+```sh
+scp server/deploy/nginx-timelapse.conf root@209.38.23.138:/etc/nginx/sites-available/timelapse
+ssh root@209.38.23.138 'nginx -t && systemctl reload nginx'
+```
+
+certbot renews the certificate on its own and reloads nginx afterwards.
 
 ## Configuring a camera
 
@@ -62,10 +137,10 @@ docker compose run --rm timelapse-server timelapse-server gen-camera-key
 
 Restart the server to apply changes: `docker compose restart`.
 
-### 2. Files on the Pico
+### 2. Files on the board
 
 The firmware reads its settings from files in [firmware/data/](firmware/data/), which are
-uploaded to the Pico's flash filesystem.
+uploaded to the board's flash filesystem.
 
 `firmware/data/wifi`:
 
@@ -84,6 +159,9 @@ uploaded to the Pico's flash filesystem.
 
 - The camera ID becomes the folder name for its photos and is looked up in `config.yaml`.
   Use only letters, digits, `-` and `_`, up to 19 characters.
+- For a board with two cameras, put both IDs on the first line, separated by a comma:
+  `front,back`. The first is the camera on the first CS pin (see the wiring below). Each
+  camera has its own photos and its own settings in `config.yaml`.
 - The server IP must be an IP address, not a hostname.
 - The port line is optional and defaults to 9090.
 
@@ -94,38 +172,116 @@ Example:
 
 ```
 indoor-plants
-192.168.1.50
+192.168.1.154
 9090
 ```
 
-### 3. Flash the Pico
+### 3. Flash the board
 
-Wiring between the Pico and the Arducam Mega (SPI0):
+Each board has its own PlatformIO environment in [platformio.ini](firmware/platformio.ini):
 
-| Arducam | Pico GPIO |
+| Board | Environment |
 |---|---|
-| CS | 17 |
-| MISO | 16 |
-| MOSI | 19 |
-| SCK | 18 |
+| Raspberry Pi Pico W | `pico` (the default) |
+| Waveshare ESP32-S3-Zero | `esp32-s3-zero` |
 
-Set `upload_port` and `monitor_port` in [platformio.ini](firmware/platformio.ini) to the Pico's
-serial port, then:
+Wiring between the board and the Arducam Mega (pins are set in
+[board.h](firmware/src/board.h)):
+
+| Arducam | Pico GPIO (SPI0) | ESP32-S3-Zero GPIO |
+|---|---|---|
+| CS | 17 | 1 |
+| MISO | 16 | 3 |
+| MOSI | 19 | 2 |
+| SCK | 18 | 4 |
+| CS of a second camera | 20 | 5 |
+
+A second camera shares MISO, MOSI and SCK with the first, and only its CS pin is separate.
+The cameras take turns: one is woken, takes its photo and uploads it before the other one
+starts, so they never both draw current for a photo at once.
+
+A camera can be unplugged and plugged back in while the board runs:
+
+- **Missing camera:** the board looks for it every 5 seconds, and it takes no photos until it's
+  found. The other camera carries on. The "Booted" MQTT message lists each camera's sensor id,
+  or "not connected".
+- **Messages:** "Camera connected", "Camera not connected", or "Camera disconnected, photo
+  abandoned" if it goes missing during a photo. The server still has that photo as due, so
+  the camera takes it once it's back.
+- **During the capture:** unplugging a camera in the second or so it spends capturing makes
+  the camera library wait forever. The watchdog then restarts the board, which carries on
+  without that camera.
+- **During the upload:** the rest of that photo uploads as garbage.
+
+For the Pico, set `upload_port` and `monitor_port` in `platformio.ini` to its serial port. The
+ESP32-S3-Zero's port is found automatically. Then upload, passing the board's environment
+with `-e`, or pick it in VS Code's PlatformIO environment switcher:
 
 ```sh
 cd firmware
-pio run -t uploadfs   # uploads the files from data/
-pio run -t upload     # uploads the firmware
-pio device monitor    # optional: watch the serial log
+pio run -e esp32-s3-zero -t uploadfs   # uploads the files from data/
+pio run -e esp32-s3-zero -t upload     # uploads the firmware
+pio device monitor -e esp32-s3-zero    # optional: watch the serial log
 ```
 
-Re-run `uploadfs` whenever you change a file in `data/`.
+Without `-e`, these commands use the Pico. Re-run `uploadfs` whenever you change a file in
+`data/`. If the ESP32-S3-Zero won't go into upload mode, hold its BOOT button while plugging
+it in, then upload again.
+
+The board's LED is on while it's connected to MQTT. On the ESP32-S3-Zero, that's the RGB LED
+in dim blue.
 
 The camera checks with the server every 30 seconds and takes a photo when one is due. Debug
 messages are also published over MQTT to `camera-<cameraId>/debug` on the broker at
-`192.168.1.100:1883` (hardcoded in [main_camera.cpp](firmware/src/main_camera.cpp)).
+`192.168.1.100:1883` (hardcoded in [main_camera.cpp](firmware/src/main_camera.cpp)). A
+board with two cameras uses the first camera's ID there, and each message about a photo
+starts with the ID of the camera it's about.
+
+### Updating over WiFi
+
+Once a board has been flashed over USB with this firmware, later uploads can go over WiFi,
+with the board's `-ota` environment and its address:
+
+```sh
+cd firmware
+pio run -e esp32-s3-zero-ota -t upload --upload-port camera-indoor-plants.local
+pio run -e pico-ota -t uploadfs --upload-port 192.168.1.57   # the files from data/
+```
+
+- **Address:** each board answers to `camera-<cameraId>.local`, with the first camera's ID
+  on a board with two. If that doesn't resolve, use its IP address, which it sends in its
+  "Booted" MQTT message.
+- **Password:** the camera key. The board only accepts uploads that log in with its `/key`,
+  and the upload reads the key from `data/key`. A board without a key file accepts no OTA
+  uploads.
+- **Firewall:** the board downloads the image by connecting back to this computer on a
+  random port, so a firewall here must allow incoming connections from it.
+- `uploadfs` replaces all of the board's files with `data/`, so `data/` must hold that
+  camera's files.
+- The board stops taking photos during the upload, then reboots into the new firmware. Its
+  MQTT log says "OTA update finished, rebooting", or "OTA update failed" with the reason.
+- The Pico saves the new firmware to its filesystem and copies it into place on reboot, so
+  the firmware has to fit in the 1MB filesystem.
 
 ## Power usage
+
+The board is busy for a few seconds per photo and waits the rest of the time, so the
+firmware keeps the waiting cheap:
+
+- `loop()` sleeps 50ms after each pass, so the CPU idles instead of running at 100%. It
+  doesn't sleep while uploading a photo.
+- The camera is in its low power mode except while taking a photo. With two cameras, only
+  one takes a photo at a time.
+- WiFi power saving is on: the radio sleeps between the access point's beacons and stays
+  connected. The Pico's WiFi library turns it off, so the firmware turns it back on.
+- The ESP32-S3 runs at 80MHz between photos (`board_build.f_cpu` in
+  [platformio.ini](firmware/platformio.ini)), the lowest clock WiFi works at. From when the
+  server asks for a photo until it's uploaded, it runs at 240MHz: reading the photo from the
+  camera is CPU bound, since the camera library makes a separate SPI call for every byte.
+
+The board logs its CPU temperature over MQTT every 5 minutes.
+
+Measured on the Pico W with an older firmware that did none of this:
 
 - 30mA standby
 - 300mA when working

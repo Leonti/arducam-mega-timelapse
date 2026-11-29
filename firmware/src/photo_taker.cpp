@@ -1,15 +1,23 @@
 #include "photo_taker.h"
 #include <ArduinoJson.h>
 #include <WiFi.h>
+#include <inttypes.h>
+#include <stdarg.h>
 
-PhotoTaker::PhotoTaker(Arducam_Mega& arducam, Client& client, Debug& debug) {
+// The camera library's reset command. It doesn't export these.
+#define CAM_REG_SENSOR_RESET     0x07
+#define CAM_SENSOR_RESET_ENABLE  (1 << 6)
+
+PhotoTaker::PhotoTaker(const char* cameraId, Arducam_Mega& arducam, Client& client, Debug& debug) {
+  strlcpy(this->cameraId, cameraId, sizeof(this->cameraId));
   this->arducam = &arducam;
   this->debug = &debug;
   this->client = &client;
+  // The first loop() looks for the camera straight away
+  lastCameraCheck = millis() - CAMERA_CHECK_MS;
 }
 
-bool PhotoTaker::begin(const char* cameraId, const char* serverIp, uint16_t serverPort, const char* key) {
-  strlcpy(this->cameraId, cameraId, sizeof(this->cameraId));
+bool PhotoTaker::begin(const char* serverIp, uint16_t serverPort, const char* key) {
   snprintf(authorization, sizeof(authorization), "Bearer %s", key);
 
   IPAddress serverAddress;
@@ -17,13 +25,104 @@ bool PhotoTaker::begin(const char* cameraId, const char* serverIp, uint16_t serv
     return false;
   }
   httpClient = new HttpClient(*client, serverAddress, serverPort);
-  // Default is 30s, which would trip the 8.3s watchdog if the server stops responding
+  // Default is 30s, which would trip the watchdog (8.3s on the Pico) if the server stops responding
   httpClient->setHttpResponseTimeout(5000);
   return true;
 }
 
 char* PhotoTaker::getCameraId() {
   return this->cameraId;
+}
+
+bool PhotoTaker::isUploading() {
+  return state == UPLOAD_STARTED;
+}
+
+bool PhotoTaker::isTakingPhoto() {
+  return state != IDLE;
+}
+
+bool PhotoTaker::isBusy() {
+  return isTakingPhoto() || connecting;
+}
+
+bool PhotoTaker::isCameraConnected() {
+  return cameraConnected;
+}
+
+// Starts the reset that every photo begins with, without the library's reset(), which waits
+// for the camera to finish it with no timeout. With no camera there, it goes nowhere.
+void PhotoTaker::startCameraReset() {
+  ArducamCamera* camera = arducam->getCameraInstance();
+  camera->arducamCameraOp->writeReg(camera, CAM_REG_SENSOR_RESET, CAM_SENSOR_RESET_ENABLE);
+  resetStarted = millis();
+}
+
+// Whether the camera says it's idle, ready for a command. This is the status the library's
+// waits poll, and what Arducam's multi-camera example checks to find cameras. With no camera
+// there, MISO's pull-up makes every read 0xFF, which isn't idle.
+bool PhotoTaker::cameraAnswers() {
+  ArducamCamera* camera = arducam->getCameraInstance();
+  // A few reads, in case it's still finishing the last command
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (cameraHeartBeat(camera)) {
+      return true;
+    }
+    delay(1);
+  }
+  return false;
+}
+
+// While the camera is missing: every CAMERA_CHECK_MS, resets it and gives it
+// CAMERA_RESET_TIMEOUT_MS to answer, over several loop() passes. The reset makes it answer
+// even if it was left in low power mode, e.g. by the firmware before an OTA update.
+void PhotoTaker::connectLoop(unsigned long now) {
+  if (!connecting) {
+    if (now - lastCameraCheck >= CAMERA_CHECK_MS) {
+      startCameraReset();
+      connecting = true;
+    }
+    return;
+  }
+
+  if (cameraAnswers()) {
+    connecting = false;
+    // Safe now that it answers: begin() resets the camera again and reads which sensor it has
+    arducam->begin();
+    // Low power until the first photo, as it is between photos: each photo wakes the camera
+    // and takePicture() puts it back to low power
+    arducam->lowPowerOn();
+    cameraConnected = true;
+    cameraMissingLogged = false;
+    log("Camera connected, sensor id 0x%02X", arducam->getCameraInstance()->cameraId);
+  } else if (now - resetStarted > CAMERA_RESET_TIMEOUT_MS) {
+    connecting = false;
+    lastCameraCheck = now;
+    if (!cameraMissingLogged) {
+      cameraMissingLogged = true;
+      log("Camera not connected, looking for it every %ds", CAMERA_CHECK_MS / 1000);
+    }
+  }
+}
+
+// The camera stopped answering partway through a photo. The server still has the photo as
+// due, so it's taken once the camera is back.
+void PhotoTaker::cameraLost() {
+  log("Camera disconnected, photo abandoned. Looking for it every %ds", CAMERA_CHECK_MS / 1000);
+  cameraConnected = false;
+  cameraMissingLogged = true;
+  lastCameraCheck = millis();
+  state = IDLE;
+  lastStateChange = millis();
+}
+
+void PhotoTaker::log(const char* format, ...) {
+  int prefixLength = snprintf(debug->debugBuffer, sizeof(debug->debugBuffer), "%s: ", cameraId);
+  va_list args;
+  va_start(args, format);
+  vsnprintf(debug->debugBuffer + prefixLength, sizeof(debug->debugBuffer) - prefixLength, format, args);
+  va_end(args);
+  debug->debug(debug->debugBuffer);
 }
 
 bool PhotoTaker::getPhotoConfig() {
@@ -45,14 +144,15 @@ bool PhotoTaker::getPhotoConfig() {
   Serial.print("Status code: ");
   Serial.println(statusCode);
   if (statusCode == 401) {
-    debug->debug("Server rejected the camera key: check /key and cameraKeys in config.yaml");
+    log("Server rejected the camera key: check /key and cameraKeys in config.yaml");
   }
   if (statusCode == 200) {
     
     StaticJsonDocument<1024> doc;
     DeserializationError error = deserializeJson(doc, response);
 
-    debug->debug(response.c_str());
+    // Not log(): the response can be longer than debugBuffer
+    debug->debug((String(cameraId) + ": " + response).c_str());
 
     // Test if parsing succeeds.
     if (error) {
@@ -86,6 +186,8 @@ bool PhotoTaker::getPhotoConfig() {
 }
 
 void PhotoTaker::resetCamera() {
+  // Resets the camera again, now that it's known to answer: the library also clears what it
+  // remembers about the camera's format and resolution, so takePicture() sets them again
   arducam->reset();
   arducam->lowPowerOff();
   state = CAMERA_RESET;
@@ -142,9 +244,8 @@ bool PhotoTaker::waitingForFocus(uint32_t now) {
     return true;
   }
 
-  sprintf(debug->debugBuffer, "%s after %lums (focus status 0x%02X)",
-          focused ? "Focused" : "Focus timed out", now - lastStateChange, status);
-  debug->debug(debug->debugBuffer);
+  log("%s after %" PRIu32 "ms (focus status 0x%02X)",
+      focused ? "Focused" : "Focus timed out", now - lastStateChange, status);
   focusDone = true;
   return false;
 }
@@ -156,7 +257,7 @@ bool PhotoTaker::takePicture() {
   arducam->takePicture(CAM_IMAGE_MODE_WQXGA2, CAM_IMAGE_PIX_FMT_JPG);
   CamStatus status = arducam->takePicture(CAM_IMAGE_MODE_WQXGA2, CAM_IMAGE_PIX_FMT_JPG);
   arducam->lowPowerOn();
-  debug->debug("Picture taken");
+  log("Picture taken");
   state = PICTURE_TAKEN;
   lastStateChange = millis();
   return status == CAM_ERR_SUCCESS; 
@@ -167,16 +268,14 @@ bool PhotoTaker::startUpload() {
   bytesUploaded = 0;
   bufferPosition = 0;
 
-  sprintf(debug->debugBuffer, "Picture length is: %d\n", pictureLength);
-  debug->debug(debug->debugBuffer);
+  log("Picture length is: %" PRIu32 "\n", pictureLength);
 
   char url[40];
   snprintf(url, sizeof(url), "/upload/%s", cameraId);
   httpClient->beginRequest();
   int result = httpClient->put(url);
   if (result != HTTP_SUCCESS) {
-    sprintf(debug->debugBuffer, "Failed to connect to upload server: %d\n", result);
-    debug->debug(debug->debugBuffer);
+    log("Failed to connect to upload server: %d\n", result);
     httpClient->stop();
     state = IDLE;
     lastStateChange = millis();
@@ -209,8 +308,7 @@ bool PhotoTaker::continueUpload() {
     if (written < (size_t) bufferPosition) {
       // The write timed out or the connection dropped. Give up; the server still
       // considers the photo due, so it will be retaken on the next poll.
-      sprintf(debug->debugBuffer, "Upload failed after %d bytes out of %d\n", bytesUploaded, pictureLength);
-      debug->debug(debug->debugBuffer);
+      log("Upload failed after %" PRIu32 " bytes out of %" PRIu32 "\n", bytesUploaded, pictureLength);
       httpClient->stop();
       state = IDLE;
       lastStateChange = millis();
@@ -220,25 +318,21 @@ bool PhotoTaker::continueUpload() {
 
     if (millis() - lastUploadUpdate > 5000) {
       lastUploadUpdate = millis();
-      sprintf(debug->debugBuffer, "Written %d bytes out of %d\n", bytesUploaded, pictureLength);
-      debug->debug(debug->debugBuffer);  
+      log("Written %" PRIu32 " bytes out of %" PRIu32 "\n", bytesUploaded, pictureLength);
     }
   }
 
   if (!arducam->getReceivedLength()) {
-    sprintf(debug->debugBuffer, "Written %d bytes\n", bytesUploaded);
-    debug->debug(debug->debugBuffer);
+    // lastStateChange is when the upload started
+    log("Written %" PRIu32 " bytes in %lums\n", bytesUploaded, millis() - lastStateChange);
 
     httpClient->endRequest();
     int statusCode = httpClient->responseStatusCode();
     String response = httpClient->responseBody();
     httpClient->stop();
 
-    sprintf(debug->debugBuffer, "Status code after upload %d\n", statusCode);
-    debug->debug(debug->debugBuffer);
-
-    sprintf(debug->debugBuffer, "Upload response '%s'\n", response.c_str());
-    debug->debug(debug->debugBuffer);
+    log("Status code after upload %d\n", statusCode);
+    log("Upload response '%s'\n", response.c_str());
 
     state = IDLE;
     lastStateChange = millis();
@@ -248,17 +342,30 @@ bool PhotoTaker::continueUpload() {
 }
 
 void PhotoTaker::loop() {
+  long now = millis();
+
+  if (!cameraConnected) {
+    connectLoop(now);
+    return;
+  }
+
   if (!httpClient) {
     return; // begin() failed, so there is no server to talk to
   }
 
-  long now = millis();
+  // These steps talk to an awake camera. A single check covers each one: the camera answers
+  // as soon as a command is done. Not needed for the upload, whose FIFO reads don't wait for
+  // the camera; a camera unplugged then reads as 0xFF and spoils that photo.
+  if ((state == CAMERA_RESET || state == CAMERA_CONFIGURED) && !cameraAnswers()) {
+    cameraLost();
+    return;
+  }
 
   if (state == IDLE && now - lastStateChange > 30 * 1000) {
     if (WiFi.status() != WL_CONNECTED) {
       // Log once per disconnect, but keep checking every loop so the poll runs as soon as WiFi is back
       if (!wifiDisconnectLogged) {
-        debug->debug("WiFi is not connected, skipping api call");
+        log("WiFi is not connected, skipping api call");
         wifiDisconnectLogged = true;
       }
       return;
@@ -266,22 +373,30 @@ void PhotoTaker::loop() {
     wifiDisconnectLogged = false;
     bool result = getPhotoConfig();
     if (!result) {
-      debug->debug("Failed to get photo config");
+      log("Failed to get photo config");
     } else {
-      debug->debug("Photo config updated");
+      log("Photo config updated");
     }
   } else if (state == PHOTO_CONFIG_UPDATED && serverResponse.takePicture) {
-    debug->debug("Resetting camera");
-    resetCamera();
+    log("Resetting camera");
+    // The camera is in low power mode, and may have been unplugged since the last photo
+    startCameraReset();
+    state = CAMERA_WAKING;
+    lastStateChange = now;
+  } else if (state == CAMERA_WAKING) {
+    if (cameraAnswers()) {
+      resetCamera();
+    } else if (now - resetStarted > CAMERA_RESET_TIMEOUT_MS) {
+      cameraLost();
+    }
   } else if (state == CAMERA_RESET && now - lastStateChange > 2 * 1000) {
-    debug->debug("Configuring camera");
+    log("Configuring camera");
     configureCamera();
   } else if (state == CAMERA_CONFIGURED) {
     // Focus and auto exposure adjust at the same time; take the photo once both are done
     bool focusing = waitingForFocus(now);
     if (!focusing && now - lastStateChange >= serverResponse.config.exposureSettleSeconds * 1000) {
-      sprintf(debug->debugBuffer, "Taking picture %lums after configuring the camera", now - lastStateChange);
-      debug->debug(debug->debugBuffer);
+      log("Taking picture %lums after configuring the camera", (unsigned long) (now - lastStateChange));
       takePicture();
     }
   } else if (state == PICTURE_TAKEN) {
