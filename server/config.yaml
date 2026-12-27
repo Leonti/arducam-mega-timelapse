@@ -7,6 +7,11 @@
 default:
   # A photo is taken once per interval, aligned to UTC wall-clock minutes.
   intervalMinutes: 1
+  # Daily periods when it's too dark for photos, so cameras are told not to take any. Times
+  # are UTC, HH:MM; `to` is when photos start again. A period can run past midnight, e.g.
+  # from 22:00 to 05:00. Use [] to take photos around the clock.
+  lowLightPeriods:
+    - { from: '09:00', to: '20:00' }
   # The camera is powered down between photos and its auto exposure starts over on each
   # wake-up. In dim light it needs several seconds to brighten the image; if photos come
   # out too dark at dusk or at night, increase this (max 30).
@@ -29,6 +34,7 @@ cameras: {}
   # indoor-plants:
   #   intervalMinutes: 5
   #   brightness: 1
+  #   lowLightPeriods: []   # replaces the default's periods, here with none
 
 # SHA-256 of the key every camera sends with its requests, see src/camera_key.rs. The key
 # itself goes in each camera's firmware/data/key file. To replace it, run

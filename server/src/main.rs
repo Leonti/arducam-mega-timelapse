@@ -163,9 +163,10 @@ async fn get_config(
     validate_camera_id(&camera_id)?;
 
     let config = state.config.for_camera(&camera_id);
-    let current_slot = interval_slot(Utc::now(), config);
-    let take_picture =
-        state.last_upload_slot.lock().unwrap().get(&camera_id) != Some(&current_slot);
+    let now = Utc::now();
+    let current_slot = interval_slot(now, config);
+    let take_picture = !config.is_low_light(now.time())
+        && state.last_upload_slot.lock().unwrap().get(&camera_id) != Some(&current_slot);
 
     Ok(Json(ConfigResponse {
         take_picture,

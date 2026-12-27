@@ -96,7 +96,11 @@ cameras:
   indoor-plants:
     intervalMinutes: 5   # one photo every 5 minutes instead of every minute
     brightness: 1
+    lowLightPeriods:     # no photos in these daily periods (UTC), [] for none
+      - { from: '10:00', to: '19:00' }
 ```
+
+A camera's `lowLightPeriods` replace the default ones rather than adding to them.
 
 All cameras send the same key with every request. `config.yaml` holds only its hash, as
 `cameraKey`; the key itself goes in each camera's `firmware/data/key` file (step 2), so a

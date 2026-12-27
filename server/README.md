@@ -16,7 +16,8 @@ then update `cameraKey` and every camera's `data/key` file.
 
 - `GET /config/<cameraId>`: returns `{"takePicture": bool, "config": {...}}`.
   `takePicture` is true when the camera hasn't uploaded a photo yet in the current
-  `intervalMinutes` slot (slots are aligned to UTC wall-clock minutes).
+  `intervalMinutes` slot (slots are aligned to UTC wall-clock minutes) and the current time
+  isn't in one of its `lowLightPeriods`.
 - `PUT /upload/<cameraId>` (or `POST`): raw JPEG body. Saved to
   `$UPLOADS_DIR/<cameraId>/<year>/<month>/<day>/<hour>/<minute>.jpg` using the UTC time
   the upload started. Returns `201` with the relative path.
