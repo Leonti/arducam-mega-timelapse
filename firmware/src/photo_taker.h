@@ -13,6 +13,11 @@
 // Pieces fill the buffer on a good connection. Each failure halves them, down to this, since
 // small ones are more likely to get through a bad one, and each success doubles them again.
 #define MIN_PIECE_SIZE  4096
+// Bad connections also lose big packets much more often than small ones: 90% of 1400 byte ones
+// and 20% of 300 byte ones, on the worst of these cameras. Small ones are slower on a good
+// connection, so each failure goes to the next size here, and a photo without any goes back one.
+#define PACKET_SIZES  {1500, 600, 300}
+
 // How much of a piece is written to the socket per loop(). Kept small so a slow WiFi link can't
 // block a write past the watchdog, but at least a few packets: with 1KB writes, uploads were
 // 30% slower.
@@ -26,7 +31,7 @@
 // How long a piece may go without sending anything before it's sent again
 #define PIECE_STALL_MS     12000
 // How long the server gets to answer a piece
-#define PIECE_RESPONSE_TIMEOUT_MS 10000
+#define PIECE_RESPONSE_TIMEOUT_MS 20000
 #define PIECE_RETRY_DELAY_MS      1000
 // The photo is given up after this long without the server confirming a piece
 #define UPLOAD_GIVE_UP_MS  (10 * 60 * 1000)
@@ -149,6 +154,7 @@ private:
   uint32_t pieceLength;   // of the piece being sent, 0 between pieces
   uint32_t pieceSent;     // how much of it has been written to the socket
   uint32_t piecesResent;
+  int packetSizeIndex = 0; // in PACKET_SIZES
   unsigned long lastUploadProgress = 0; // when a write last sent something
   unsigned long lastPieceConfirmed = 0;
   unsigned long lastPieceFailure = 0;

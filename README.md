@@ -247,6 +247,8 @@ What the firmware does when the connection is bad:
   sent again, so a dropout doesn't cost the whole photo. Pieces shrink to as little as 4 KB
   while the connection is bad. The photo is only abandoned after 10 minutes without progress,
   or if the server restarts, and then a new one is taken on a later poll.
+- **Smaller packets:** a weak signal loses far more big packets than small ones, so a failed piece
+  is sent again in smaller packets. A photo without failures goes back to bigger, faster ones.
 - **Access point:** the ESP32-S3 joins the strongest access point with the configured name. On
   the Pico W, the radio's own firmware picks.
 - **Reconnecting:** WiFi is restarted after 2 minutes without a connection. It's also restarted

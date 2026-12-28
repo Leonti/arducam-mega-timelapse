@@ -9,6 +9,9 @@ import shutil
 CHANGES = {
     "CONFIG_PM_ENABLE": "y",
     "CONFIG_FREERTOS_USE_TICKLESS_IDLE": "y",
+    # How long TCP waits before it sends a lost packet again, in ms, until it knows how long
+    # answers take. The default is 3000, too slow for a connection that loses many packets.
+    "CONFIG_LWIP_TCP_RTO_TIME": "500",
 }
 
 project = env.subst("$PROJECT_DIR")

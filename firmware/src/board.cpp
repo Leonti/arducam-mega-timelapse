@@ -2,6 +2,14 @@
 #include "Arduino.h"
 #include <SPI.h>
 #include <WiFi.h>
+#include <lwip/netif.h>
+
+void setPacketSize(uint16_t bytes) {
+  // lwIP works out a connection's segment size from this when it connects
+  if (netif_default != nullptr) {
+    netif_default->mtu = bytes;
+  }
+}
 
 #if defined(ARDUINO_ARCH_RP2040)
 

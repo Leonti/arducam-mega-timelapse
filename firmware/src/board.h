@@ -55,6 +55,9 @@ void wifiPowerSave(bool on);
 // take different units.
 void setClientTimeout(WiFiClient& client, int seconds);
 
+// The size of the packets that connections made after this send, 1500 by default
+void setPacketSize(uint16_t bytes);
+
 // From the chip's random number generator
 uint32_t randomNumber();
 

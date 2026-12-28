@@ -10,6 +10,9 @@
 
 uint8_t PhotoTaker::imageBuff[BUFFER_SIZE];
 
+static const uint16_t packetSizes[] = PACKET_SIZES;
+static const int packetSizeCount = sizeof(packetSizes) / sizeof(packetSizes[0]);
+
 PhotoTaker::PhotoTaker(const char* cameraId, Arducam_Mega& arducam, WiFiClient& client, Debug& debug) {
   strlcpy(this->cameraId, cameraId, sizeof(this->cameraId));
   this->arducam = &arducam;
@@ -369,6 +372,8 @@ bool PhotoTaker::startPiece() {
            cameraId, photoId, bytesUploaded, pictureLength);
   requests++;
   watchdogReset();
+  // Only matters if this makes a new connection, as it does after a failure
+  setPacketSize(packetSizes[packetSizeIndex]);
   setClientTimeout(*client, CONNECT_TIMEOUT_S);
   httpClient->beginRequest();
   int result = httpClient->put(url);
@@ -395,6 +400,7 @@ void PhotoTaker::pieceFailed(const char* reason) {
   log("%s, %" PRIu32 " of %" PRIu32 " bytes uploaded, WiFi signal %ddBm", reason,
       bytesUploaded, pictureLength, (int) WiFi.RSSI());
   pieceSize = std::max(pieceLength / 2, (uint32_t) MIN_PIECE_SIZE);
+  packetSizeIndex = std::min(packetSizeIndex + 1, packetSizeCount - 1);
   pieceLength = 0;
   lastPieceFailure = millis();
 }
@@ -420,8 +426,12 @@ void PhotoTaker::finishPiece() {
 
   if (statusCode == 201) {
     // lastStateChange is when the upload started
-    log("Uploaded %" PRIu32 " bytes in %lums, %" PRIu32 " pieces resent, WiFi signal %ddBm",
-        pictureLength, millis() - lastStateChange, piecesResent, (int) WiFi.RSSI());
+    log("Uploaded %" PRIu32 " bytes in %lums, %" PRIu32 " pieces resent, %u byte packets, WiFi signal %ddBm",
+        pictureLength, millis() - lastStateChange, piecesResent, packetSizes[packetSizeIndex],
+        (int) WiFi.RSSI());
+    if (piecesResent == 0) {
+      packetSizeIndex = std::max(packetSizeIndex - 1, 0);
+    }
     log("Status code after upload %d\n", statusCode);
     log("Upload response '%s'\n", response.c_str());
     failuresInARow = 0;
