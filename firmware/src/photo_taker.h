@@ -176,5 +176,6 @@ private:
   void pieceFailed(const char* reason);
   void uploadFailed(const char* reason);
   int waitForStatusCode(unsigned long timeoutMs);
+  String readResponseBody();
 };
 #endif

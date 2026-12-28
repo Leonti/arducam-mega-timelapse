@@ -168,6 +168,46 @@ int PhotoTaker::waitForStatusCode(unsigned long timeoutMs) {
   return statusCode;
 }
 
+// Instead of the library's responseBody(), which only recognizes "Content-Length" in exactly that
+// case. The server sends it in lower case, and without a length the library waits another
+// second for more, for every piece of a photo.
+String PhotoTaker::readResponseBody() {
+  String line;
+  String body;
+  int length = -1; // unknown until the header
+  bool inBody = false;
+  unsigned long lastRead = millis();
+  while (!(inBody && length >= 0 && (int) body.length() >= length) &&
+         millis() - lastRead < RESPONSE_READ_TIMEOUT_MS) {
+    watchdogReset();
+    int c = client->available() ? client->read() : -1;
+    if (c < 0) {
+      if (!client->connected()) {
+        break;
+      }
+      delay(1);
+      continue;
+    }
+    lastRead = millis();
+    if (inBody) {
+      body += (char) c;
+    } else if (c == '\n') {
+      line.trim();
+      if (line.length() == 0) {
+        inBody = true;
+      }
+      line.toLowerCase();
+      if (line.startsWith("content-length:")) {
+        length = line.substring(strlen("content-length:")).toInt();
+      }
+      line = "";
+    } else {
+      line += (char) c;
+    }
+  }
+  return body;
+}
+
 bool PhotoTaker::getPhotoConfig() {
   char url[40];
   snprintf(url, sizeof(url), "/config/%s", cameraId);
@@ -192,7 +232,7 @@ bool PhotoTaker::getPhotoConfig() {
   int statusCode = waitForStatusCode(CONFIG_RESPONSE_TIMEOUT_MS);
   String response;
   if (statusCode > 0) {
-    response = httpClient->responseBody();
+    response = readResponseBody();
     watchdogReset();
   } else {
     failedRequests++;
@@ -421,7 +461,7 @@ void PhotoTaker::finishPiece() {
     pieceFailed("No answer to a piece");
     return;
   }
-  String response = httpClient->responseBody();
+  String response = readResponseBody();
   watchdogReset();
 
   if (statusCode == 201) {
