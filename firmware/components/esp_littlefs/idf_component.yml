@@ -1,0 +1,3 @@
+dependencies:
+  # The version in the prebuilt Arduino framework
+  joltwallet/littlefs: "==1.14.1"

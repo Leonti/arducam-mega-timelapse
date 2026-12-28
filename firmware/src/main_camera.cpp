@@ -16,9 +16,15 @@
 #define DEFAULT_SERVER_PORT 9090
 #define MAX_CAMERAS 2
 
-// How long loop() sleeps after each pass, except during an upload
-#define LOOP_IDLE_MS 50
-#define STATUS_REPORT_MS (5 * 60 * 1000)
+// How long loop() waits after each pass while taking a photo, and while there's nothing to do.
+// During an upload it doesn't.
+#define LOOP_BUSY_MS 50
+#define LOOP_IDLE_MS 200
+#define STATUS_REPORT_MS      (5 * 60 * 1000)
+#define TEMPERATURE_REPORT_MS (60 * 1000)
+
+// New firmware is kept once it has run this long and still reaches the server
+#define ACCEPT_FIRMWARE_MS (10 * 60 * 1000)
 
 // PubSubClient waits this long for the broker, 15s by default, without feeding the watchdog.
 // Together with connecting it has to stay below the Pico's 8.3s.
@@ -252,6 +258,7 @@ unsigned long lastMqttStatusCheck = 0;
 // When the current WiFi outage was noticed, 0 if none is being timed
 unsigned long lastWifiDisconnectStart = 0;
 unsigned long lastStatusReport = 0;
+unsigned long lastTemperatureReport = 0;
 // When the timelapse server or the MQTT broker was last reached, or the board booted
 unsigned long lastContact = 0;
 unsigned long lastWifiRestart = 0;
@@ -294,6 +301,20 @@ void checkContact() {
   }
 }
 
+// Until this keeps new firmware, a restart goes back to the old one: by hand, or by
+// checkContact() or checkUploads() if the new one can't reach the server
+void checkNewFirmware() {
+  if (millis() < ACCEPT_FIRMWARE_MS) {
+    return;
+  }
+  for (int i = 0; i < cameraCount; i++) {
+    unsigned long contact = photoTakers[i]->lastServerContact();
+    if (contact != 0 && millis() - contact < 60 * 1000 && photoTakers[i]->consecutiveFailedUploads() == 0) {
+      acceptFirmware();
+    }
+  }
+}
+
 // Restarts WiFi, and later the board, if photos keep failing to upload
 void checkUploads() {
   // The number of failures in a row that WiFi is restarted at next
@@ -333,9 +354,9 @@ void reportStatus() {
     failed += photoTakers[i]->failedRequestCount();
   }
   snprintf(debug.debugBuffer, sizeof(debug.debugBuffer),
-           "CPU temperature %.1fC, WiFi signal %ddBm, %lu of %lu server requests failed, "
+           "WiFi signal %ddBm, %lu of %lu server requests failed, "
            "%u WiFi restarts, up %lu minutes",
-           cpuTemperature(), (int) WiFi.RSSI(), (unsigned long) failed,
+           (int) WiFi.RSSI(), (unsigned long) failed,
            (unsigned long) requests, wifiRestarts, millis() / 60000);
   debug.debug(debug.debugBuffer);
 }
@@ -366,6 +387,7 @@ void loop() {
     }
     checkContact();
     checkUploads();
+    checkNewFirmware();
   }
 
   if (now - lastMqttStatusCheck > 5000) {
@@ -384,6 +406,12 @@ void loop() {
   if (now - lastStatusReport > STATUS_REPORT_MS) {
     lastStatusReport = now;
     reportStatus();
+  }
+
+  if (now - lastTemperatureReport > TEMPERATURE_REPORT_MS) {
+    lastTemperatureReport = now;
+    snprintf(debug.debugBuffer, sizeof(debug.debugBuffer), "CPU temperature %.1fC", cpuTemperature());
+    debug.debug(debug.debugBuffer);
   }
 
   mqttClient.loop();
@@ -408,6 +436,6 @@ void loop() {
   // network stack until the next pass, and an OTA upload itself runs inside otaLoop().
   // An upload sends one chunk per pass, so it doesn't wait.
   if (!uploading) {
-    delay(LOOP_IDLE_MS);
+    delay(busyCamera != nullptr ? LOOP_BUSY_MS : LOOP_IDLE_MS);
   }
 }

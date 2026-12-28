@@ -134,3 +134,11 @@ out
 
 config.json
 firmware/data/credentials
+
+# Written by the ESP32 build, see firmware/esp32_framework.py
+firmware/CMakeLists.txt
+firmware/src/CMakeLists.txt
+firmware/default.csv
+firmware/sdkconfig.*
+firmware/managed_components
+firmware/dependencies.lock

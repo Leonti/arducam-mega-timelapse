@@ -58,8 +58,13 @@ void setClientTimeout(WiFiClient& client, int seconds);
 // Degrees Celsius, from the chip's own sensor
 float cpuTemperature();
 
-// ESP32: full speed (240MHz) while `on`, otherwise board_build.f_cpu from platformio.ini.
+// ESP32: full speed (240MHz) while `on`. Otherwise board_build.f_cpu from platformio.ini while
+// there's something to do, and light sleep, which keeps WiFi connected, while there isn't.
 // The Pico always runs at full speed, so there it does nothing.
 void cpuFullSpeed(bool on);
+
+// ESP32: keeps the firmware that's running. After an OTA update, a board that restarts before
+// this is called goes back to the firmware it had. The Pico can't do that.
+void acceptFirmware();
 
 #endif

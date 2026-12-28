@@ -70,13 +70,23 @@ float cpuTemperature() {
 void cpuFullSpeed(bool) {
 }
 
+void acceptFirmware() {
+}
+
 #elif defined(ESP32)
 
 #include <driver/gpio.h>
+#include <esp_ota_ops.h>
+#include <esp_pm.h>
 #include <esp_task_wdt.h>
+#include <esp_wifi.h>
 
 // WS2812 RGB LED on the ESP32-S3-Zero
 #define RGB_LED_PIN 21
+
+#define STAY_AWAKE_AFTER_BOOT_MS (30 * 1000)
+// The radio wakes up for one in this many of the access point's beacons, usually 10 per second
+#define WIFI_LISTEN_INTERVAL 10
 
 void cameraSpiBegin() {
   // The Arducam_Mega constructor calls SPI.begin() without pins, which does nothing
@@ -84,6 +94,10 @@ void cameraSpiBegin() {
   SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN);
   // MISO floats otherwise, see board.h
   gpio_pullup_en((gpio_num_t) MISO_PIN);
+  // Pins keep their state in light sleep, so the cameras stay deselected
+  for (int pin : {SCK_PIN, MISO_PIN, MOSI_PIN, CSN_PIN, CSN2_PIN, RGB_LED_PIN}) {
+    gpio_sleep_sel_dis((gpio_num_t) pin);
+  }
   // The library never sets a clock, and the ESP32 default is 1MHz. 4MHz is the Pico's default.
   SPI.setFrequency(4000000);
 }
@@ -112,8 +126,20 @@ void restartBoard() {
 }
 
 void setStatusLed(bool on) {
+#if CONFIG_PM_ENABLE
+  // The LED's signal is timed with a clock that slows down when the CPU does, which would turn
+  // it into another color, so that has to wait
+  static esp_pm_lock_handle_t lock = nullptr;
+  if (lock == nullptr && esp_pm_lock_create(ESP_PM_APB_FREQ_MAX, 0, "led", &lock) != ESP_OK) {
+    return;
+  }
+  esp_pm_lock_acquire(lock);
+#endif
   // Dim blue: some boards swap the LED's red and green
   neopixelWrite(RGB_LED_PIN, 0, 0, on ? 16 : 0);
+#if CONFIG_PM_ENABLE
+  esp_pm_lock_release(lock);
+#endif
 }
 
 void wifiOff() {
@@ -127,13 +153,22 @@ void wifiBegin(const char* ssid, const char* password) {
   // couple of seconds longer, and the results are sorted by signal strength.
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-  WiFi.begin(ssid, password);
+  // Without connecting yet, because begin() can't set the listen interval
+  WiFi.begin(ssid, password, 0, nullptr, false);
+  wifi_config_t config;
+  if (esp_wifi_get_config(WIFI_IF_STA, &config) == ESP_OK) {
+    config.sta.listen_interval = WIFI_LISTEN_INTERVAL;
+    esp_wifi_set_config(WIFI_IF_STA, &config);
+  }
+  esp_wifi_connect();
 }
 
 void wifiPowerSave(bool on) {
-  // Min modem is the default. Not WIFI_PS_MAX_MODEM: it sleeps through some DTIM beacons and
-  // can miss broadcasts like ARP and mDNS, which OTA uploads need.
-  WiFi.setSleep(on ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+  // The default, WIFI_PS_MIN_MODEM, wakes up for every beacon that announces broadcasts. That
+  // kept the radio on for 90% of the time, and it was the board's main source of heat. This
+  // wakes up every WIFI_LISTEN_INTERVAL beacons and misses most broadcasts in between, like
+  // ARP and mDNS, so finding the board on the network can take a few tries.
+  WiFi.setSleep(on ? WIFI_PS_MAX_MODEM : WIFI_PS_NONE);
 }
 
 void setClientTimeout(WiFiClient& client, int seconds) {
@@ -145,15 +180,52 @@ float cpuTemperature() {
 }
 
 void cpuFullSpeed(bool on) {
+#if CONFIG_PM_ENABLE
+  enum PowerMode { NOT_SET, FULL_SPEED, SLOW, LIGHT_SLEEP };
+  static PowerMode current = NOT_SET;
+
+  // USB stops working in light sleep, so not while a computer is connected (a charger doesn't
+  // count). One connected during light sleep is noticed at the next photo. A computer needs a
+  // moment to show up after booting, and staying awake then also leaves time to flash the board.
+  bool stayAwake = millis() < STAY_AWAKE_AFTER_BOOT_MS || Serial.isPlugged();
+  PowerMode wanted = on ? FULL_SPEED : (stayAwake ? SLOW : LIGHT_SLEEP);
+  if (wanted == current) {
+    return;
+  }
+  // The clock is at max_freq_mhz while any task runs. When all of them wait, it drops to
+  // min_freq_mhz, or the chip sleeps. WiFi keeps it awake while the radio is in use.
+  esp_pm_config_esp32s3_t config = {};
+  config.max_freq_mhz = on ? 240 : F_CPU / 1000000;
+  config.min_freq_mhz = on ? 240 : 40;
+  config.light_sleep_enable = wanted == LIGHT_SLEEP;
+  esp_err_t result = esp_pm_configure(&config);
+  if (result == ESP_OK) {
+    current = wanted;
+  } else {
+    Serial.printf("Setting the CPU speed failed: %s\n", esp_err_to_name(result));
+  }
+#else
   // The core starts at F_CPU, before setup()
   static bool isFullSpeed = false;
   if (on == isFullSpeed) {
     return;
   }
   isFullSpeed = on;
-  // 80, 160 and 240MHz all come from the same PLL with an 80MHz APB, so switching between
-  // them leaves the SPI clock, timers and WiFi alone
   setCpuFrequencyMhz(on ? 240 : F_CPU / 1000000);
+#endif
+}
+
+// Called by the Arduino core at boot. Otherwise it accepts new firmware straight away.
+extern "C" bool verifyRollbackLater() {
+  return true;
+}
+
+void acceptFirmware() {
+  static bool accepted = false;
+  if (!accepted) {
+    accepted = true;
+    esp_ota_mark_app_valid_cancel_rollback();
+  }
 }
 
 #endif

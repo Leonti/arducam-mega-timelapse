@@ -254,6 +254,10 @@ What the firmware does when the connection is bad:
   WiFi is restarted after 3 failed uploads in a row, and again after 6. After 9 the board
   reboots.
 
+- **New firmware (ESP32-S3):** after an OTA update, the board goes back to the previous firmware
+  if it restarts before the new one has run for 10 minutes and reached the server. Unplugging
+  it during that time does the same.
+
 Every 5 minutes the board logs its signal strength, failed server requests, WiFi restarts and
 uptime over MQTT, all counted since it booted. The signal is also in the "Booted" message and
 in the messages about finished and failed uploads. As a rough guide, -65dBm or higher is good,
@@ -270,14 +274,21 @@ firmware keeps the waiting cheap:
   one takes a photo at a time.
 - WiFi power saving is on except while uploading a photo: the radio sleeps between the access
   point's beacons and stays connected. The Pico's WiFi library turns it off, so the firmware
-  turns it back on.
+  turns it back on. On the ESP32-S3 the radio only wakes up about once a second, so finding the
+  board on the network, e.g. for an OTA update, can take a few tries.
 - The ESP32-S3 runs at 80MHz between photos (`board_build.f_cpu` in
   [platformio.ini](firmware/platformio.ini)), the lowest clock WiFi works at. From when the
   server asks for a photo until it's uploaded, it runs at 240MHz: reading the photo from the
   camera is CPU bound, since the camera library makes a separate SPI call for every byte.
 
-The board logs its CPU temperature over MQTT every 5 minutes, along with the state of its WiFi
-connection (see below).
+- The ESP32-S3 also goes into light sleep whenever it has nothing to do between photos, except
+  in the first 30 seconds after booting and while a computer is connected over USB. USB doesn't
+  work in light sleep: to flash a board that's asleep, unplug it and plug it back in. The
+  prebuilt Arduino framework can't do this, so the build compiles it from source
+  ([esp32_framework.py](firmware/esp32_framework.py)).
+
+The board logs its CPU temperature over MQTT every minute. On an ESP32-S3 with a camera, the
+radio and light sleep changes brought it down from 70-73°C between photos to 55-62°C.
 
 Measured on the Pico W with an older firmware that did none of this:
 
