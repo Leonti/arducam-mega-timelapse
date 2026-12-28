@@ -28,6 +28,11 @@ void otaBegin(const char* hostname, const char* password, Debug& debug) {
 
   ArduinoOTA.setHostname(hostname);
   ArduinoOTA.setPassword(password);
+#if defined(ESP32)
+  // An update fails after 4 times this long without data. The default of 1s is too short for
+  // weak WiFi; the 4 together have to stay below the watchdog's 40s.
+  ArduinoOTA.setTimeout(5000);
+#endif
 
   // The whole upload runs inside ArduinoOTA.handle(), so the watchdog is fed from these
   ArduinoOTA.onStart([]() {
