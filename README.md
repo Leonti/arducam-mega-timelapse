@@ -94,7 +94,7 @@ it has an entry under `cameras`, which only needs to list the settings that diff
 ```yaml
 cameras:
   indoor-plants:
-    intervalMinutes: 5   # one photo every 5 minutes instead of every minute
+    intervalMinutes: 1   # one photo every minute instead of every 5 minutes
     brightness: 1
     lowLightPeriods:     # no photos in these daily periods (UTC), [] for none
       - { from: '10:00', to: '19:00' }

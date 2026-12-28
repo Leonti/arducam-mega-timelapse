@@ -6,7 +6,7 @@
 
 default:
   # A photo is taken once per interval, aligned to UTC wall-clock minutes.
-  intervalMinutes: 1
+  intervalMinutes: 5
   # Daily periods when it's too dark for photos, so cameras are told not to take any. Times
   # are UTC, HH:MM; `to` is when photos start again. A period can run past midnight, e.g.
   # from 22:00 to 05:00. Use [] to take photos around the clock.
@@ -32,7 +32,7 @@ default:
 
 cameras: {}
   # indoor-plants:
-  #   intervalMinutes: 5
+  #   intervalMinutes: 1
   #   brightness: 1
   #   lowLightPeriods: []   # replaces the default's periods, here with none
 
