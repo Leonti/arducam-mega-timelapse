@@ -3,11 +3,26 @@
 
 #include "debug.h"
 #include <ArduinoHttpClient.h>
+#include <WiFi.h>
 #include "Arducam_Mega.h"
 
 // Image data is read from the camera and written to the socket in chunks of this size, one
-// chunk per loop(). Kept small so a slow WiFi link can't block loop() past the watchdog.
+// chunk per loop(). Kept small so a slow WiFi link can't block a write past the watchdog, but
+// at least a few packets: with 1KB writes, uploads were 30% slower.
 #define  BUFFER_SIZE  4096
+
+// How long connecting to the server may take. Long enough for a lost packet to be sent again.
+#define CONNECT_TIMEOUT_S  6
+// How long a write may block without sending anything. It isn't a failure: loop() carries on
+// where it stopped. The ESP32 ignores this, see watchdogBegin().
+#define WRITE_TIMEOUT_S    1
+// How long an upload may go without sending anything before it's given up, and how long the
+// server gets to answer once it's sent. The server gives up on a silent upload after 30s.
+#define UPLOAD_STALL_MS    25000
+// How long the server gets to answer the request for the photo config
+#define CONFIG_RESPONSE_TIMEOUT_MS 10000
+// How long reading a response may stall once it has started to arrive
+#define RESPONSE_READ_TIMEOUT_MS   5000
 
 // Values of `autoFocus` in the server's camera config
 #define AUTO_FOCUS_OFF         0
@@ -63,18 +78,23 @@ enum PICTURE_STATE {
 // CAMERA_CHECK_MS, and only takes photos once it's found.
 class PhotoTaker {
 public:
-  PhotoTaker(const char* cameraId, Arducam_Mega& arducam, Client& client, Debug& debug);
+  PhotoTaker(const char* cameraId, Arducam_Mega& arducam, WiFiClient& client, Debug& debug);
   bool begin(const char* serverIp, uint16_t serverPort, const char* key);
   void loop();
   char* getCameraId();
   bool isCameraConnected();
-  // True while a photo is being sent, one chunk per loop()
+  // True once a photo is taken, while it's being sent, one chunk per loop()
   bool isUploading();
   // True from when the server asks for a photo until it's uploaded or has failed
   bool isTakingPhoto();
   // True while taking a photo or looking for the camera: either way, the camera may be
   // awake. Other cameras wait until this is false.
   bool isBusy();
+  // When the server last answered or accepted part of a photo, 0 for never
+  unsigned long lastServerContact();
+  // Requests to the server since boot, and how many of them got no answer
+  uint32_t requestCount();
+  uint32_t failedRequestCount();
 
 private:
   char cameraId[20] = "";
@@ -83,7 +103,7 @@ private:
   uint8_t imageBuff[BUFFER_SIZE] = {0};
   unsigned long lastConfigCheck = 0;
   Debug* debug;
-  Client* client;
+  WiFiClient* client;
   HttpClient* httpClient = nullptr;
   Arducam_Mega* arducam;
   ServerResponse serverResponse;
@@ -108,8 +128,13 @@ private:
   uint32_t lastStateChange = 0;
   uint32_t pictureLength;
   uint32_t bytesUploaded;
-  int bufferPosition;
-  uint32_t lastUploadUpdate;
+  int bufferPosition; // bytes in imageBuff
+  int bufferSent;     // how many of those have been written to the socket
+  unsigned long lastUploadProgress = 0;
+  unsigned long lastContact = 0;
+  uint32_t requests = 0;
+  uint32_t failedRequests = 0;
+  uint32_t lastUploadUpdate = 0;
   uint32_t lastFocusCheck = 0;
   bool focusDone = false;
   bool wifiDisconnectLogged = false;
@@ -117,5 +142,7 @@ private:
   bool takePicture();
   bool startUpload();
   bool continueUpload();
+  void uploadFailed();
+  int waitForStatusCode(unsigned long timeoutMs);
 };
 #endif

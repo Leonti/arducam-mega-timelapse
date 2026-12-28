@@ -1,14 +1,14 @@
 #include "photo_taker.h"
 #include <ArduinoJson.h>
-#include <WiFi.h>
 #include <inttypes.h>
 #include <stdarg.h>
+#include "board.h"
 
 // The camera library's reset command. It doesn't export these.
 #define CAM_REG_SENSOR_RESET     0x07
 #define CAM_SENSOR_RESET_ENABLE  (1 << 6)
 
-PhotoTaker::PhotoTaker(const char* cameraId, Arducam_Mega& arducam, Client& client, Debug& debug) {
+PhotoTaker::PhotoTaker(const char* cameraId, Arducam_Mega& arducam, WiFiClient& client, Debug& debug) {
   strlcpy(this->cameraId, cameraId, sizeof(this->cameraId));
   this->arducam = &arducam;
   this->debug = &debug;
@@ -25,8 +25,6 @@ bool PhotoTaker::begin(const char* serverIp, uint16_t serverPort, const char* ke
     return false;
   }
   httpClient = new HttpClient(*client, serverAddress, serverPort);
-  // Default is 30s, which would trip the watchdog (8.3s on the Pico) if the server stops responding
-  httpClient->setHttpResponseTimeout(5000);
   return true;
 }
 
@@ -35,7 +33,7 @@ char* PhotoTaker::getCameraId() {
 }
 
 bool PhotoTaker::isUploading() {
-  return state == UPLOAD_STARTED;
+  return state == PICTURE_TAKEN || state == UPLOAD_STARTED;
 }
 
 bool PhotoTaker::isTakingPhoto() {
@@ -48,6 +46,18 @@ bool PhotoTaker::isBusy() {
 
 bool PhotoTaker::isCameraConnected() {
   return cameraConnected;
+}
+
+unsigned long PhotoTaker::lastServerContact() {
+  return lastContact;
+}
+
+uint32_t PhotoTaker::requestCount() {
+  return requests;
+}
+
+uint32_t PhotoTaker::failedRequestCount() {
+  return failedRequests;
 }
 
 // Starts the reset that every photo begins with, without the library's reset(), which waits
@@ -125,17 +135,60 @@ void PhotoTaker::log(const char* format, ...) {
   debug->debug(debug->debugBuffer);
 }
 
+// Waits for the server to answer the request that was just sent. Returns the status code, or a
+// negative HTTP_ERROR_* if there was no answer.
+int PhotoTaker::waitForStatusCode(unsigned long timeoutMs) {
+  // Not left to responseStatusCode(), which would wait without feeding the watchdog
+  unsigned long started = millis();
+  while (!client->available() && client->connected() && millis() - started < timeoutMs) {
+    watchdogReset();
+    delay(10);
+  }
+  watchdogReset();
+  if (!client->available()) {
+    return HTTP_ERROR_TIMED_OUT;
+  }
+  // Set for every request: HttpClient::stop() puts back the default of 30s, which is longer
+  // than the watchdog allows
+  httpClient->setHttpResponseTimeout(RESPONSE_READ_TIMEOUT_MS);
+  int statusCode = httpClient->responseStatusCode();
+  watchdogReset();
+  if (statusCode > 0) {
+    lastContact = millis();
+  }
+  return statusCode;
+}
+
 bool PhotoTaker::getPhotoConfig() {
   char url[40];
   snprintf(url, sizeof(url), "/config/%s", cameraId);
+  requests++;
+  watchdogReset();
+  setClientTimeout(*client, CONNECT_TIMEOUT_S);
   httpClient->beginRequest();
-  httpClient->get(url);
+  int result = httpClient->get(url);
+  watchdogReset();
+  if (result != HTTP_SUCCESS) {
+    failedRequests++;
+    httpClient->stop();
+    lastStateChange = millis();
+    log("Failed to connect to the server: %d, WiFi signal %ddBm", result, (int) WiFi.RSSI());
+    return false;
+  }
+  setClientTimeout(*client, WRITE_TIMEOUT_S);
   httpClient->sendHeader("Authorization", authorization);
   httpClient->endRequest();
 
   // read the status code and body of the response
-  int statusCode = httpClient->responseStatusCode();
-  String response = httpClient->responseBody();
+  int statusCode = waitForStatusCode(CONFIG_RESPONSE_TIMEOUT_MS);
+  String response;
+  if (statusCode > 0) {
+    response = httpClient->responseBody();
+    watchdogReset();
+  } else {
+    failedRequests++;
+    log("No answer from the server: %d, WiFi signal %ddBm", statusCode, (int) WiFi.RSSI());
+  }
   httpClient->stop();
 
   // Wait a full poll interval before asking again, whether or not this request succeeded
@@ -267,20 +320,27 @@ bool PhotoTaker::startUpload() {
   pictureLength = arducam->getTotalLength();
   bytesUploaded = 0;
   bufferPosition = 0;
+  bufferSent = 0;
 
   log("Picture length is: %" PRIu32 "\n", pictureLength);
 
   char url[40];
   snprintf(url, sizeof(url), "/upload/%s", cameraId);
+  requests++;
+  watchdogReset();
+  setClientTimeout(*client, CONNECT_TIMEOUT_S);
   httpClient->beginRequest();
   int result = httpClient->put(url);
+  watchdogReset();
   if (result != HTTP_SUCCESS) {
-    log("Failed to connect to upload server: %d\n", result);
+    failedRequests++;
+    log("Failed to connect to upload server: %d, WiFi signal %ddBm", result, (int) WiFi.RSSI());
     httpClient->stop();
     state = IDLE;
     lastStateChange = millis();
     return false;
   }
+  setClientTimeout(*client, WRITE_TIMEOUT_S);
   httpClient->sendHeader("Authorization", authorization);
   httpClient->sendHeader("Content-Type", "image/jpeg");
   httpClient->sendHeader("Content-Length", pictureLength);
@@ -288,47 +348,76 @@ bool PhotoTaker::startUpload() {
 
   state = UPLOAD_STARTED;
   lastStateChange = millis();
+  lastUploadProgress = millis();
 
   return true;
 }
 
+// Gives up on the photo. The server still has it as due, so it's retaken on the next poll.
+void PhotoTaker::uploadFailed() {
+  failedRequests++;
+  log("Upload failed after %" PRIu32 " bytes out of %" PRIu32 ", WiFi signal %ddBm",
+      bytesUploaded, pictureLength, (int) WiFi.RSSI());
+  httpClient->stop();
+  state = IDLE;
+  lastStateChange = millis();
+}
+
 bool PhotoTaker::continueUpload() {
-  // readBuff() does an SPI burst read but is limited to 255 bytes per call.
-  while (bufferPosition < BUFFER_SIZE && arducam->getReceivedLength()) {
-    uint8_t bytesRead = arducam->readBuff(imageBuff + bufferPosition, std::min(BUFFER_SIZE - bufferPosition, 255));
-    if (bytesRead == 0) {
-      break;
+  if (bufferSent == bufferPosition) {
+    bufferPosition = 0;
+    bufferSent = 0;
+    // readBuff() does an SPI burst read but is limited to 255 bytes per call.
+    while (bufferPosition < BUFFER_SIZE && arducam->getReceivedLength()) {
+      uint8_t bytesRead = arducam->readBuff(imageBuff + bufferPosition, std::min(BUFFER_SIZE - bufferPosition, 255));
+      if (bytesRead == 0) {
+        break;
+      }
+      bufferPosition += bytesRead;
     }
-    bufferPosition += bytesRead;
   }
 
-  if (bufferPosition > 0) {
-    size_t written = httpClient->write(imageBuff, bufferPosition);
-    bytesUploaded += written;
-    if (written < (size_t) bufferPosition) {
-      // The write timed out or the connection dropped. Give up; the server still
-      // considers the photo due, so it will be retaken on the next poll.
-      log("Upload failed after %" PRIu32 " bytes out of %" PRIu32 "\n", bytesUploaded, pictureLength);
-      httpClient->stop();
-      state = IDLE;
-      lastStateChange = millis();
-      return false;
+  if (bufferSent < bufferPosition) {
+    size_t length = bufferPosition - bufferSent;
+    watchdogReset();
+    size_t written = httpClient->write(imageBuff + bufferSent, length);
+    watchdogReset();
+    if (written > 0) {
+      bufferSent += written;
+      bytesUploaded += written;
+      lastUploadProgress = millis();
+      lastContact = lastUploadProgress;
     }
-    bufferPosition = 0;
+    if (written < length) {
+      // The write timed out or the connection dropped. While it's still open, the rest of the
+      // buffer is sent on the next loop(): a weak WiFi link often recovers by itself.
+      if (!client->connected() || millis() - lastUploadProgress > UPLOAD_STALL_MS) {
+        uploadFailed();
+        return false;
+      }
+      return true;
+    }
+  }
 
-    if (millis() - lastUploadUpdate > 5000) {
-      lastUploadUpdate = millis();
-      log("Written %" PRIu32 " bytes out of %" PRIu32 "\n", bytesUploaded, pictureLength);
-    }
+  if (millis() - lastUploadUpdate > 5000) {
+    lastUploadUpdate = millis();
+    log("Written %" PRIu32 " bytes out of %" PRIu32 "\n", bytesUploaded, pictureLength);
   }
 
   if (!arducam->getReceivedLength()) {
     // lastStateChange is when the upload started
-    log("Written %" PRIu32 " bytes in %lums\n", bytesUploaded, millis() - lastStateChange);
+    log("Written %" PRIu32 " bytes in %lums, WiFi signal %ddBm", bytesUploaded,
+        millis() - lastStateChange, (int) WiFi.RSSI());
 
     httpClient->endRequest();
-    int statusCode = httpClient->responseStatusCode();
+    // The end of the photo may still be on its way, so this waits as long as a stalled write
+    int statusCode = waitForStatusCode(UPLOAD_STALL_MS);
+    if (statusCode <= 0) {
+      uploadFailed();
+      return false;
+    }
     String response = httpClient->responseBody();
+    watchdogReset();
     httpClient->stop();
 
     log("Status code after upload %d\n", statusCode);

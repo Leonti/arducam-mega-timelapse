@@ -32,6 +32,7 @@ void otaBegin(const char* hostname, const char* password, Debug& debug) {
   // The whole upload runs inside ArduinoOTA.handle(), so the watchdog is fed from these
   ArduinoOTA.onStart([]() {
     watchdogReset();
+    wifiPowerSave(false);
     otaDebug->debug(ArduinoOTA.getCommand() == U_FLASH
                     ? "OTA firmware update started" : "OTA filesystem update started");
   });
@@ -44,6 +45,7 @@ void otaBegin(const char* hostname, const char* password, Debug& debug) {
   });
   ArduinoOTA.onError([](ota_error_t error) {
     watchdogReset();
+    wifiPowerSave(true);
     snprintf(otaDebug->debugBuffer, sizeof(otaDebug->debugBuffer),
              "OTA update failed: %s", otaErrorMessage(error));
     otaDebug->debug(otaDebug->debugBuffer);

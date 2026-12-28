@@ -239,6 +239,23 @@ pio run -e pico-ota -t uploadfs --upload-port 192.168.1.57   # the files from da
 - The Pico saves the new firmware to its filesystem and copies it into place on reboot, so
   the firmware has to fit in the 1MB filesystem.
 
+## Weak WiFi
+
+What the firmware does when the connection is bad:
+
+- **Stalled uploads:** an upload carries on after a stall of up to 25 seconds. After that, or if
+  the connection drops, the photo is abandoned, and a new one is taken on a later poll.
+- **Access point:** the ESP32-S3 joins the strongest access point with the configured name. On
+  the Pico W, the radio's own firmware picks.
+- **Reconnecting:** WiFi is restarted after 2 minutes without a connection. It's also restarted
+  when it looks connected but neither the timelapse server nor the MQTT broker has been
+  reached for 3 minutes. After 30 minutes of that, connected or not, the board reboots.
+
+Every 5 minutes the board logs its signal strength, failed server requests, WiFi restarts and
+uptime over MQTT, all counted since it booted. The signal is also in the "Booted" message and
+in the messages about finished and failed uploads. As a rough guide, -65dBm or higher is good,
+and below -75dBm expect trouble.
+
 ## Power usage
 
 The board is busy for a few seconds per photo and waits the rest of the time, so the
@@ -248,14 +265,16 @@ firmware keeps the waiting cheap:
   doesn't sleep while uploading a photo.
 - The camera is in its low power mode except while taking a photo. With two cameras, only
   one takes a photo at a time.
-- WiFi power saving is on: the radio sleeps between the access point's beacons and stays
-  connected. The Pico's WiFi library turns it off, so the firmware turns it back on.
+- WiFi power saving is on except while uploading a photo: the radio sleeps between the access
+  point's beacons and stays connected. The Pico's WiFi library turns it off, so the firmware
+  turns it back on.
 - The ESP32-S3 runs at 80MHz between photos (`board_build.f_cpu` in
   [platformio.ini](firmware/platformio.ini)), the lowest clock WiFi works at. From when the
   server asks for a photo until it's uploaded, it runs at 240MHz: reading the photo from the
   camera is CPU bound, since the camera library makes a separate SPI call for every byte.
 
-The board logs its CPU temperature over MQTT every 5 minutes.
+The board logs its CPU temperature over MQTT every 5 minutes, along with the state of its WiFi
+connection (see below).
 
 Measured on the Pico W with an older firmware that did none of this:
 

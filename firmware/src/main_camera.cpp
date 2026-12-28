@@ -18,7 +18,20 @@
 
 // How long loop() sleeps after each pass, except during an upload
 #define LOOP_IDLE_MS 50
-#define TEMPERATURE_REPORT_MS (5 * 60 * 1000)
+#define STATUS_REPORT_MS (5 * 60 * 1000)
+
+// PubSubClient waits this long for the broker, 15s by default, without feeding the watchdog.
+// Together with connecting it has to stay below the Pico's 8.3s.
+#define MQTT_CONNECT_TIMEOUT_S  3
+#define MQTT_RESPONSE_TIMEOUT_S 4
+
+// WiFi is restarted after being disconnected for this long
+#define WIFI_RECONNECT_MS   (2 * 60 * 1000)
+// WiFi can also look connected while nothing gets through. It's restarted when neither the
+// timelapse server nor the MQTT broker has been reached for this long...
+#define NO_CONTACT_WIFI_RESTART_MS (3 * 60 * 1000)
+// ...and as a last resort, the board is, whether or not WiFi looks connected
+#define NO_CONTACT_REBOOT_MS (30 * 60 * 1000)
 
 WiFiClient wifiClient;
 // Plain HTTP to the local timelapse server, one connection per camera; separate from MQTT
@@ -53,9 +66,8 @@ void initWiFi() {
   Serial.println("");
   Serial.printf("'%s'", password.c_str());
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid.c_str(), password.c_str());
-  wifiPowerSave();
+  wifiBegin(ssid.c_str(), password.c_str());
+  wifiPowerSave(true);
   //WiFi.begin("LeontiAndroid", "0abca18a4c50");
   Serial.print("Connecting to WiFi ..");
   WiFi.persistent(true);
@@ -70,6 +82,7 @@ uint8_t buffer[255];
 
 bool mqttReconnect() {
   Serial.println("Attempting MQTT connection...");
+  watchdogReset();
   // Attempt to connect
   if (mqttClient.connect(boardName.c_str(), "mqtt", "mqtt")) {
     debug.debug("MQTT Connected");
@@ -77,9 +90,9 @@ bool mqttReconnect() {
     static bool bootReported = false;
     if (!bootReported) {
       bootReported = true;
-      int length = snprintf(debug.debugBuffer, sizeof(debug.debugBuffer), "Booted%s, IP %s",
+      int length = snprintf(debug.debugBuffer, sizeof(debug.debugBuffer), "Booted%s, IP %s, WiFi signal %ddBm",
                             rebootedByWatchdog() ? " after watchdog reset" : "",
-                            WiFi.localIP().toString().c_str());
+                            WiFi.localIP().toString().c_str(), (int) WiFi.RSSI());
       for (int i = 0; i < cameraCount; i++) {
         if (photoTakers[i]->isCameraConnected()) {
           length += snprintf(debug.debugBuffer + length, sizeof(debug.debugBuffer) - length,
@@ -94,6 +107,7 @@ bool mqttReconnect() {
     }
   }
 
+  watchdogReset();
   return mqttClient.connected();
 }
 
@@ -188,6 +202,8 @@ void setup() {
     }
   }
 
+  setClientTimeout(wifiClient, MQTT_CONNECT_TIMEOUT_S);
+  mqttClient.setSocketTimeout(MQTT_RESPONSE_TIMEOUT_S);
   debug.begin(String("camera-" + boardName + "/debug").c_str());
 
   // The camera key doubles as the OTA password; it's in data/key on the uploading computer too
@@ -215,13 +231,79 @@ PhotoTaker* photoTakersLoop() {
   return busy;
 }
 
+bool isAnyCameraTakingPhoto() {
+  for (int i = 0; i < cameraCount; i++) {
+    if (photoTakers[i]->isTakingPhoto()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool isWifiConnected = false;
 unsigned long lastReconnectAttempt = 0;
 unsigned long lastWiFiStatusCheck = 0;
 unsigned long lastMqttStatusCheck = 0;
 // When the current WiFi outage was noticed, 0 if none is being timed
 unsigned long lastWifiDisconnectStart = 0;
-unsigned long lastTemperatureReport = 0;
+unsigned long lastStatusReport = 0;
+// When the timelapse server or the MQTT broker was last reached, or the board booted
+unsigned long lastContact = 0;
+unsigned long lastWifiRestart = 0;
+unsigned int wifiRestarts = 0;
+
+void restartWifi() {
+  unsigned long started = millis();
+  lastWifiRestart = started;
+  lastWifiDisconnectStart = 0;
+  wifiRestarts++;
+  // So the main loop notices the new connection and restarts the OTA server
+  isWifiConnected = false;
+  watchdogReset();
+  wifiOff();
+  initWiFi();
+  watchdogReset();
+  Serial.printf("Reconnect init took %lums\n", millis() - started);
+}
+
+// Restarts WiFi, and later the board, if nothing on the network can be reached
+void checkContact() {
+  if (mqttClient.connected()) {
+    lastContact = millis();
+  }
+  for (int i = 0; i < cameraCount; i++) {
+    unsigned long contact = photoTakers[i]->lastServerContact();
+    if (contact != 0 && (long) (contact - lastContact) > 0) {
+      lastContact = contact;
+    }
+  }
+
+  unsigned long silence = millis() - lastContact;
+  if (silence > NO_CONTACT_REBOOT_MS) {
+    Serial.println("Nothing reached for 30 minutes, rebooting");
+    restartBoard();
+  } else if (silence > NO_CONTACT_WIFI_RESTART_MS && WiFi.status() == WL_CONNECTED &&
+             millis() - lastWifiRestart > NO_CONTACT_WIFI_RESTART_MS) {
+    Serial.println("WiFi is connected but nothing can be reached, restarting it");
+    restartWifi();
+  }
+}
+
+// Totals since boot, so nothing is lost if some reports don't get through
+void reportStatus() {
+  uint32_t requests = 0;
+  uint32_t failed = 0;
+  for (int i = 0; i < cameraCount; i++) {
+    requests += photoTakers[i]->requestCount();
+    failed += photoTakers[i]->failedRequestCount();
+  }
+  snprintf(debug.debugBuffer, sizeof(debug.debugBuffer),
+           "CPU temperature %.1fC, WiFi signal %ddBm, %lu of %lu server requests failed, "
+           "%u WiFi restarts, up %lu minutes",
+           cpuTemperature(), (int) WiFi.RSSI(), (unsigned long) failed,
+           (unsigned long) requests, wifiRestarts, millis() / 60000);
+  debug.debug(debug.debugBuffer);
+}
 
 void loop() {
   watchdogReset();
@@ -235,13 +317,9 @@ void loop() {
       if (lastWifiDisconnectStart == 0) {
         lastWifiDisconnectStart = millis();
         Serial.println("WiFi disconnect detecting, waiting for 2 minutes before reconnecting");
-      } else if (now - lastWifiDisconnectStart > 60 * 1000 * 2) {
-        lastWifiDisconnectStart = 0;
+      } else if (now - lastWifiDisconnectStart > WIFI_RECONNECT_MS) {
         Serial.println("WiFi has not reconnected by itself in 2 minutes, reconnecting manually");
-        wifiOff();
-        initWiFi();
-        long reconnectTime = millis() - now;
-        Serial.printf("Reconnect init took %ldms\n", reconnectTime);
+        restartWifi();
       }
 
     } else if (WiFi.status() == WL_CONNECTED && !isWifiConnected) {
@@ -251,24 +329,25 @@ void loop() {
       Serial.println(WiFi.localIP());
       otaStart();
     }
+    checkContact();
   }
 
   if (now - lastMqttStatusCheck > 5000) {
     lastMqttStatusCheck = now;
     if (!mqttClient.connected()) {
       setStatusLed(false);
-      // Attempt to reconnect
-      mqttReconnect();
+      // Connecting can block for several seconds, so not while a photo is being taken or sent
+      if (WiFi.status() == WL_CONNECTED && !isAnyCameraTakingPhoto()) {
+        mqttReconnect();
+      }
     } else {
       setStatusLed(true);
     }
   }
 
-  if (now - lastTemperatureReport > TEMPERATURE_REPORT_MS) {
-    lastTemperatureReport = now;
-    snprintf(debug.debugBuffer, sizeof(debug.debugBuffer), "CPU temperature %.1fC",
-             cpuTemperature());
-    debug.debug(debug.debugBuffer);
+  if (now - lastStatusReport > STATUS_REPORT_MS) {
+    lastStatusReport = now;
+    reportStatus();
   }
 
   mqttClient.loop();
@@ -280,11 +359,19 @@ void loop() {
   // while looking for a missing camera, which is mostly waiting.
   cpuFullSpeed(busyCamera != nullptr && busyCamera->isTakingPhoto());
 
+  // The radio only stays awake for uploads
+  bool uploading = busyCamera != nullptr && busyCamera->isUploading();
+  static bool radioAwake = false;
+  if (uploading != radioAwake) {
+    radioAwake = uploading;
+    wifiPowerSave(!uploading);
+  }
+
   // Without this, loop() runs back to back and keeps a CPU core at 100% even with nothing to
   // do. Asleep, the core idles until the next interrupt. MQTT and OTA packets wait in the
   // network stack until the next pass, and an OTA upload itself runs inside otaLoop().
   // An upload sends one chunk per pass, so it doesn't wait.
-  if (busyCamera == nullptr || !busyCamera->isUploading()) {
+  if (!uploading) {
     delay(LOOP_IDLE_MS);
   }
 }

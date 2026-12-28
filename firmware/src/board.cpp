@@ -31,6 +31,10 @@ bool rebootedByWatchdog() {
   return watchdog_enable_caused_reboot();
 }
 
+void restartBoard() {
+  rp2040.reboot();
+}
+
 void setStatusLed(bool on) {
   digitalWrite(LED_BUILTIN, on ? HIGH : LOW);
 }
@@ -40,10 +44,23 @@ void wifiOff() {
   WiFi.end();
 }
 
-void wifiPowerSave() {
-  // The Pico SDK's default power saving, which WiFi.begin() replaces with none. The radio
-  // still wakes for every DTIM beacon, so broadcasts like ARP and mDNS (OTA) get through.
-  WiFi.defaultLowPowerMode();
+void wifiBegin(const char* ssid, const char* password) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+}
+
+void wifiPowerSave(bool on) {
+  if (on) {
+    // The Pico SDK's default power saving, which WiFi.begin() replaces with none. The radio
+    // still wakes for every DTIM beacon, so broadcasts like ARP and mDNS (OTA) get through.
+    WiFi.defaultLowPowerMode();
+  } else {
+    WiFi.noLowPowerMode();
+  }
+}
+
+void setClientTimeout(WiFiClient& client, int seconds) {
+  client.setTimeout(seconds * 1000);
 }
 
 float cpuTemperature() {
@@ -72,9 +89,11 @@ void cameraSpiBegin() {
 }
 
 void watchdogBegin() {
-  // Whole seconds only. Longer than the Pico's 8.3s because WiFiClient::write() on the
-  // ESP32 can block for up to 10s on a stalled connection before reporting the failure.
-  esp_task_wdt_init(12, true);
+  // Whole seconds only. Longer than the Pico's 8.3s, which is the most its hardware can do,
+  // because WiFiClient::write() on the ESP32 blocks until nothing has been sent for 10s, and
+  // setClientTimeout() doesn't change that. The 10s start over each time it sends part of
+  // the data, a packet or more, and PhotoTaker writes about 3 packets at a time.
+  esp_task_wdt_init(40, true);
   // setup() and loop() run in the same task
   esp_task_wdt_add(NULL);
 }
@@ -88,6 +107,10 @@ bool rebootedByWatchdog() {
   return reason == ESP_RST_TASK_WDT || reason == ESP_RST_INT_WDT || reason == ESP_RST_WDT;
 }
 
+void restartBoard() {
+  ESP.restart();
+}
+
 void setStatusLed(bool on) {
   // Dim blue: some boards swap the LED's red and green
   neopixelWrite(RGB_LED_PIN, 0, 0, on ? 16 : 0);
@@ -98,10 +121,23 @@ void wifiOff() {
   WiFi.disconnect(true);
 }
 
-void wifiPowerSave() {
-  // Already the default. Not WIFI_PS_MAX_MODEM: it sleeps through some DTIM beacons and can
-  // miss broadcasts like ARP and mDNS, which OTA uploads need.
-  WiFi.setSleep(WIFI_PS_MIN_MODEM);
+void wifiBegin(const char* ssid, const char* password) {
+  WiFi.mode(WIFI_STA);
+  // The default is to join the first access point found, however weak. A full scan takes a
+  // couple of seconds longer, and the results are sorted by signal strength.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.begin(ssid, password);
+}
+
+void wifiPowerSave(bool on) {
+  // Min modem is the default. Not WIFI_PS_MAX_MODEM: it sleeps through some DTIM beacons and
+  // can miss broadcasts like ARP and mDNS, which OTA uploads need.
+  WiFi.setSleep(on ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+}
+
+void setClientTimeout(WiFiClient& client, int seconds) {
+  client.setTimeout(seconds);
 }
 
 float cpuTemperature() {

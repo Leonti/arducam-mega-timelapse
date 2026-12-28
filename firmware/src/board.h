@@ -1,6 +1,8 @@
 #ifndef BOARD_H
 #define BOARD_H
 
+#include <WiFi.h>
+
 // Everything that differs between the supported boards: camera wiring, the watchdog,
 // the status LED, WiFi power, the CPU clock and the temperature sensor. The PlatformIO env picks the board.
 
@@ -29,19 +31,29 @@
 // 0xFF, where it would wait forever on 0x00.
 void cameraSpiBegin();
 
-// Resets the board if watchdogReset() isn't called for a few seconds
+// Resets the board if watchdogReset() isn't called for 8.3s on the Pico, 40s on the ESP32
 void watchdogBegin();
 void watchdogReset();
 bool rebootedByWatchdog();
+// Restarts the board on purpose; rebootedByWatchdog() is false afterwards
+void restartBoard();
 
 void setStatusLed(bool on);
 
 // Disconnects and turns the WiFi radio off, so initWiFi() can start it again
 void wifiOff();
 
-// Lets the WiFi radio sleep between the access point's beacons; it stays connected. Call
-// after WiFi.begin(), which turns this off on the Pico W.
-void wifiPowerSave();
+// Starts connecting, without waiting for it to finish. The ESP32 picks the strongest access
+// point with that name. On the Pico W, the radio's own firmware picks.
+void wifiBegin(const char* ssid, const char* password);
+
+// On: the WiFi radio sleeps between the access point's beacons; it stays connected. Off: it's
+// always listening, for uploads. Call after wifiBegin(), which turns this off on the Pico W.
+void wifiPowerSave(bool on);
+
+// How long connect() and each write() on `client` may block. The two cores' setTimeout()
+// take different units.
+void setClientTimeout(WiFiClient& client, int seconds);
 
 // Degrees Celsius, from the chip's own sensor
 float cpuTemperature();
