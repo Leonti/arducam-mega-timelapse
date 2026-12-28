@@ -4,6 +4,7 @@
 //! holds only its SHA-256, as `cameraKey`. The key is random, so a plain hash is enough;
 //! a slow password hash would add nothing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -58,11 +59,13 @@ fn to_hex(bytes: &[u8]) -> String {
 /// used to say in the log which camera was turned away.
 pub async fn require_camera_key(
     State(state): State<Arc<AppState>>,
-    Path(camera_id): Path<String>,
+    // By name, because the upload path for pieces also has a photo ID
+    Path(path): Path<HashMap<String, String>>,
     headers: HeaderMap,
     request: Request,
     next: Next,
 ) -> Response {
+    let camera_id = path.get("camera_id").map_or("", String::as_str);
     let expected = state.config.camera_key_hash();
     let key = headers
         .get(header::AUTHORIZATION)

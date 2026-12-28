@@ -63,6 +63,10 @@ void setClientTimeout(WiFiClient& client, int seconds) {
   client.setTimeout(seconds * 1000);
 }
 
+uint32_t randomNumber() {
+  return rp2040.hwrand32();
+}
+
 float cpuTemperature() {
   return analogReadTemp();
 }
@@ -173,6 +177,10 @@ void wifiPowerSave(bool on) {
 
 void setClientTimeout(WiFiClient& client, int seconds) {
   client.setTimeout(seconds);
+}
+
+uint32_t randomNumber() {
+  return esp_random();
 }
 
 float cpuTemperature() {

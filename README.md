@@ -243,17 +243,17 @@ pio run -e pico-ota -t uploadfs --upload-port 192.168.1.57   # the files from da
 
 What the firmware does when the connection is bad:
 
-- **Stalled uploads:** an upload carries on after a stall of up to 25 seconds. After that, or if
-  the connection drops, the photo is abandoned, and a new one is taken on a later poll.
+- **Uploads in pieces:** a photo is sent 32 KB at a time, and a piece that doesn't get through is
+  sent again, so a dropout doesn't cost the whole photo. Pieces shrink to as little as 4 KB
+  while the connection is bad. The photo is only abandoned after 10 minutes without progress,
+  or if the server restarts, and then a new one is taken on a later poll.
 - **Access point:** the ESP32-S3 joins the strongest access point with the configured name. On
   the Pico W, the radio's own firmware picks.
 - **Reconnecting:** WiFi is restarted after 2 minutes without a connection. It's also restarted
   when it looks connected but neither the timelapse server nor the MQTT broker has been
   reached for 3 minutes. After 30 minutes of that, connected or not, the board reboots.
-- **Failing uploads:** a bad connection can let small messages through while every photo fails.
-  WiFi is restarted after 3 failed uploads in a row, and again after 6. After 9 the board
-  reboots.
-
+- **Failing uploads:** WiFi is restarted each time 6 attempts in a row to send a piece have
+  failed, and the upload then carries on. After 30 the board reboots.
 - **New firmware (ESP32-S3):** after an OTA update, the board goes back to the previous firmware
   if it restarts before the new one has run for 10 minutes and reached the server. Unplugging
   it during that time does the same.

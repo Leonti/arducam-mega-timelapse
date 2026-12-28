@@ -55,6 +55,9 @@ void wifiPowerSave(bool on);
 // take different units.
 void setClientTimeout(WiFiClient& client, int seconds);
 
+// From the chip's random number generator
+uint32_t randomNumber();
+
 // Degrees Celsius, from the chip's own sensor
 float cpuTemperature();
 

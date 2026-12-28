@@ -8,6 +8,8 @@
 #define CAM_REG_SENSOR_RESET     0x07
 #define CAM_SENSOR_RESET_ENABLE  (1 << 6)
 
+uint8_t PhotoTaker::imageBuff[BUFFER_SIZE];
+
 PhotoTaker::PhotoTaker(const char* cameraId, Arducam_Mega& arducam, WiFiClient& client, Debug& debug) {
   strlcpy(this->cameraId, cameraId, sizeof(this->cameraId));
   this->arducam = &arducam;
@@ -60,8 +62,8 @@ uint32_t PhotoTaker::failedRequestCount() {
   return failedRequests;
 }
 
-uint32_t PhotoTaker::consecutiveFailedUploads() {
-  return failedUploadsInARow;
+uint32_t PhotoTaker::consecutiveFailures() {
+  return failuresInARow;
 }
 
 // Starts the reset that every photo begins with, without the library's reset(), which waits
@@ -320,16 +322,51 @@ bool PhotoTaker::takePicture() {
   return status == CAM_ERR_SUCCESS; 
 }
 
-bool PhotoTaker::startUpload() {
+void PhotoTaker::startUpload() {
   pictureLength = arducam->getTotalLength();
+  photoId = randomNumber();
   bytesUploaded = 0;
-  bufferPosition = 0;
-  bufferSent = 0;
+  bufferStart = 0;
+  bufferLength = 0;
+  pieceSize = BUFFER_SIZE;
+  pieceLength = 0;
+  piecesResent = 0;
 
   log("Picture length is: %" PRIu32 "\n", pictureLength);
 
-  char url[40];
-  snprintf(url, sizeof(url), "/upload/%s", cameraId);
+  // One connection for all pieces, as long as it works
+  httpClient->connectionKeepAlive();
+  state = UPLOAD_STARTED;
+  lastStateChange = millis();
+  lastPieceConfirmed = millis();
+  lastPieceFailure = millis() - PIECE_RETRY_DELAY_MS;
+}
+
+// Reads the next part of the photo from the camera, once the server has all of the last one
+bool PhotoTaker::fillBuffer() {
+  bufferStart = bytesUploaded;
+  bufferLength = 0;
+  // readBuff() does an SPI burst read but is limited to 255 bytes per call.
+  while (bufferLength < BUFFER_SIZE && arducam->getReceivedLength()) {
+    uint8_t bytesRead = arducam->readBuff(imageBuff + bufferLength, std::min(BUFFER_SIZE - bufferLength, (uint32_t) 255));
+    if (bytesRead == 0) {
+      break;
+    }
+    bufferLength += bytesRead;
+  }
+  watchdogReset();
+  return bufferLength > 0;
+}
+
+// Sends the headers for the next piece. What it sends is up to pieceSize of what the server
+// doesn't have yet.
+bool PhotoTaker::startPiece() {
+  pieceLength = std::min(pieceSize, bufferStart + bufferLength - bytesUploaded);
+  pieceSent = 0;
+
+  char url[100];
+  snprintf(url, sizeof(url), "/upload/%s/%08" PRIx32 "?offset=%" PRIu32 "&size=%" PRIu32,
+           cameraId, photoId, bytesUploaded, pictureLength);
   requests++;
   watchdogReset();
   setClientTimeout(*client, CONNECT_TIMEOUT_S);
@@ -337,110 +374,126 @@ bool PhotoTaker::startUpload() {
   int result = httpClient->put(url);
   watchdogReset();
   if (result != HTTP_SUCCESS) {
-    failedRequests++;
-    failedUploadsInARow++;
-    log("Failed to connect to upload server: %d, WiFi signal %ddBm", result, (int) WiFi.RSSI());
-    httpClient->stop();
-    state = IDLE;
-    lastStateChange = millis();
     return false;
   }
   setClientTimeout(*client, WRITE_TIMEOUT_S);
   httpClient->sendHeader("Authorization", authorization);
-  httpClient->sendHeader("Content-Type", "image/jpeg");
-  httpClient->sendHeader("Content-Length", pictureLength);
+  httpClient->sendHeader("Content-Type", "application/octet-stream");
+  httpClient->sendHeader("Content-Length", (int) pieceLength);
   httpClient->beginBody();
-
-  state = UPLOAD_STARTED;
-  lastStateChange = millis();
+  watchdogReset();
   lastUploadProgress = millis();
-
   return true;
 }
 
-// Gives up on the photo. The server still has it as due, so it's retaken on the next poll.
-void PhotoTaker::uploadFailed() {
+// The piece is sent again a bit later, on a new connection
+void PhotoTaker::pieceFailed(const char* reason) {
   failedRequests++;
-  failedUploadsInARow++;
-  log("Upload failed after %" PRIu32 " bytes out of %" PRIu32 ", WiFi signal %ddBm",
+  failuresInARow++;
+  piecesResent++;
+  httpClient->stop();
+  log("%s, %" PRIu32 " of %" PRIu32 " bytes uploaded, WiFi signal %ddBm", reason,
       bytesUploaded, pictureLength, (int) WiFi.RSSI());
+  pieceSize = std::max(pieceLength / 2, (uint32_t) MIN_PIECE_SIZE);
+  pieceLength = 0;
+  lastPieceFailure = millis();
+}
+
+// Gives up on the photo. The server still has it as due, so it's retaken on the next poll.
+void PhotoTaker::uploadFailed(const char* reason) {
+  log("Upload failed after %" PRIu32 " bytes out of %" PRIu32 ": %s, WiFi signal %ddBm",
+      bytesUploaded, pictureLength, reason, (int) WiFi.RSSI());
   httpClient->stop();
   state = IDLE;
   lastStateChange = millis();
 }
 
-bool PhotoTaker::continueUpload() {
-  if (bufferSent == bufferPosition) {
-    bufferPosition = 0;
-    bufferSent = 0;
-    // readBuff() does an SPI burst read but is limited to 255 bytes per call.
-    while (bufferPosition < BUFFER_SIZE && arducam->getReceivedLength()) {
-      uint8_t bytesRead = arducam->readBuff(imageBuff + bufferPosition, std::min(BUFFER_SIZE - bufferPosition, 255));
-      if (bytesRead == 0) {
-        break;
-      }
-      bufferPosition += bytesRead;
-    }
+// The whole piece has been written: finds out whether the server has it
+void PhotoTaker::finishPiece() {
+  int statusCode = waitForStatusCode(PIECE_RESPONSE_TIMEOUT_MS);
+  if (statusCode <= 0 || statusCode == 408) {
+    pieceFailed("No answer to a piece");
+    return;
+  }
+  String response = httpClient->responseBody();
+  watchdogReset();
+
+  if (statusCode == 201) {
+    // lastStateChange is when the upload started
+    log("Uploaded %" PRIu32 " bytes in %lums, %" PRIu32 " pieces resent, WiFi signal %ddBm",
+        pictureLength, millis() - lastStateChange, piecesResent, (int) WiFi.RSSI());
+    log("Status code after upload %d\n", statusCode);
+    log("Upload response '%s'\n", response.c_str());
+    failuresInARow = 0;
+    httpClient->stop();
+    state = IDLE;
+    lastStateChange = millis();
+    return;
   }
 
-  if (bufferSent < bufferPosition) {
-    size_t length = bufferPosition - bufferSent;
-    watchdogReset();
-    size_t written = httpClient->write(imageBuff + bufferSent, length);
-    watchdogReset();
-    if (written > 0) {
-      bufferSent += written;
-      bytesUploaded += written;
-      lastUploadProgress = millis();
-      lastContact = lastUploadProgress;
-    }
-    if (written < length) {
-      // The write timed out or the connection dropped. While it's still open, the rest of the
-      // buffer is sent on the next loop(): a weak WiFi link often recovers by itself.
-      if (!client->connected() || millis() - lastUploadProgress > UPLOAD_STALL_MS) {
-        uploadFailed();
-        return false;
-      }
-      return true;
-    }
+  // 200 for a piece it could use, 409 for one that doesn't follow on from what it has. Either
+  // way it answers how much it has. That can be more than was confirmed plus this piece, if an
+  // earlier, bigger one did arrive and only its answer got lost.
+  uint32_t received = strtoul(response.c_str(), nullptr, 10);
+  if ((statusCode == 200 || statusCode == 409) && received > bytesUploaded &&
+      received <= bufferStart + bufferLength) {
+    bytesUploaded = received;
+    pieceLength = 0;
+    pieceSize = std::min(pieceSize * 2, (uint32_t) BUFFER_SIZE);
+    failuresInARow = 0;
+    lastPieceConfirmed = millis();
+    return;
   }
 
+  log("Status code after upload %d\n", statusCode);
+  // E.g. the server restarted and lost the photo
+  uploadFailed("the server doesn't accept the next piece");
+}
+
+void PhotoTaker::continueUpload() {
   if (millis() - lastUploadUpdate > 5000) {
     lastUploadUpdate = millis();
     log("Written %" PRIu32 " bytes out of %" PRIu32 "\n", bytesUploaded, pictureLength);
   }
 
-  if (!arducam->getReceivedLength()) {
-    // lastStateChange is when the upload started
-    log("Written %" PRIu32 " bytes in %lums, WiFi signal %ddBm", bytesUploaded,
-        millis() - lastStateChange, (int) WiFi.RSSI());
-
-    httpClient->endRequest();
-    // The end of the photo may still be on its way, so this waits as long as a stalled write
-    int statusCode = waitForStatusCode(UPLOAD_STALL_MS);
-    if (statusCode <= 0) {
-      uploadFailed();
-      return false;
+  if (pieceLength == 0) {
+    if (millis() - lastPieceConfirmed > UPLOAD_GIVE_UP_MS) {
+      uploadFailed("no progress");
+      return;
     }
-    String response = httpClient->responseBody();
-    watchdogReset();
-    httpClient->stop();
-
-    if (statusCode >= 200 && statusCode < 300) {
-      failedUploadsInARow = 0;
-    } else if (statusCode == 408) {
-      // The server gave up waiting for the photo. Other errors aren't about the connection.
-      failedUploadsInARow++;
+    if (millis() - lastPieceFailure < PIECE_RETRY_DELAY_MS || WiFi.status() != WL_CONNECTED) {
+      delay(20);
+      return;
     }
-
-    log("Status code after upload %d\n", statusCode);
-    log("Upload response '%s'\n", response.c_str());
-
-    state = IDLE;
-    lastStateChange = millis();
+    if (bytesUploaded == bufferStart + bufferLength && !fillBuffer()) {
+      uploadFailed("no more data from the camera");
+      return;
+    }
+    if (!startPiece()) {
+      pieceFailed("Failed to connect to upload server");
+      return;
+    }
   }
 
-  return true;
+  size_t length = std::min(pieceLength - pieceSent, (uint32_t) WRITE_SIZE);
+  watchdogReset();
+  size_t written = httpClient->write(imageBuff + (bytesUploaded - bufferStart) + pieceSent, length);
+  watchdogReset();
+  if (written > 0) {
+    pieceSent += written;
+    lastUploadProgress = millis();
+  }
+  if (written < length) {
+    // The write timed out or the connection dropped. While it's still open, the rest is sent on
+    // the next loop(): a weak WiFi link often recovers by itself.
+    if (!client->connected() || millis() - lastUploadProgress > PIECE_STALL_MS) {
+      pieceFailed("Failed to send a piece");
+    }
+    return;
+  }
+  if (pieceSent == pieceLength) {
+    finishPiece();
+  }
 }
 
 void PhotoTaker::loop() {

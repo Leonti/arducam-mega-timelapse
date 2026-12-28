@@ -6,19 +6,30 @@
 #include <WiFi.h>
 #include "Arducam_Mega.h"
 
-// Image data is read from the camera and written to the socket in chunks of this size, one
-// chunk per loop(). Kept small so a slow WiFi link can't block a write past the watchdog, but
-// at least a few packets: with 1KB writes, uploads were 30% slower.
-#define  BUFFER_SIZE  4096
+// A photo is sent in pieces, each in its own request. The camera only lets the photo be read
+// once, so a piece stays in a buffer of this size until the server has confirmed it, and can be
+// sent again.
+#define  BUFFER_SIZE  32768
+// Pieces fill the buffer on a good connection. Each failure halves them, down to this, since
+// small ones are more likely to get through a bad one, and each success doubles them again.
+#define MIN_PIECE_SIZE  4096
+// How much of a piece is written to the socket per loop(). Kept small so a slow WiFi link can't
+// block a write past the watchdog, but at least a few packets: with 1KB writes, uploads were
+// 30% slower.
+#define WRITE_SIZE  4096
 
 // How long connecting to the server may take. Long enough for a lost packet to be sent again.
 #define CONNECT_TIMEOUT_S  6
 // How long a write may block without sending anything. It isn't a failure: loop() carries on
 // where it stopped. The ESP32 ignores this, see watchdogBegin().
 #define WRITE_TIMEOUT_S    1
-// How long an upload may go without sending anything before it's given up, and how long the
-// server gets to answer once it's sent. The server gives up on a silent upload after 30s.
-#define UPLOAD_STALL_MS    25000
+// How long a piece may go without sending anything before it's sent again
+#define PIECE_STALL_MS     12000
+// How long the server gets to answer a piece
+#define PIECE_RESPONSE_TIMEOUT_MS 10000
+#define PIECE_RETRY_DELAY_MS      1000
+// The photo is given up after this long without the server confirming a piece
+#define UPLOAD_GIVE_UP_MS  (10 * 60 * 1000)
 // How long the server gets to answer the request for the photo config
 #define CONFIG_RESPONSE_TIMEOUT_MS 10000
 // How long reading a response may stall once it has started to arrive
@@ -83,26 +94,27 @@ public:
   void loop();
   char* getCameraId();
   bool isCameraConnected();
-  // True once a photo is taken, while it's being sent, one chunk per loop()
+  // True once a photo is taken, while it's being sent, a bit per loop()
   bool isUploading();
   // True from when the server asks for a photo until it's uploaded or has failed
   bool isTakingPhoto();
   // True while taking a photo or looking for the camera: either way, the camera may be
   // awake. Other cameras wait until this is false.
   bool isBusy();
-  // When the server last answered or accepted part of a photo, 0 for never
+  // When the server last answered, 0 for never
   unsigned long lastServerContact();
   // Requests to the server since boot, and how many of them got no answer
   uint32_t requestCount();
   uint32_t failedRequestCount();
-  // Failed uploads since the last one that worked
-  uint32_t consecutiveFailedUploads();
+  // Failed attempts to send a piece of a photo since the last one that worked
+  uint32_t consecutiveFailures();
 
 private:
   char cameraId[20] = "";
   // "Bearer <key>": the server's keys are 64 hex digits
   char authorization[80];
-  uint8_t imageBuff[BUFFER_SIZE] = {0};
+  // Shared, because only one camera takes and sends a photo at a time
+  static uint8_t imageBuff[BUFFER_SIZE];
   unsigned long lastConfigCheck = 0;
   Debug* debug;
   WiFiClient* client;
@@ -129,23 +141,34 @@ private:
   PICTURE_STATE state = IDLE;
   uint32_t lastStateChange = 0;
   uint32_t pictureLength;
-  uint32_t bytesUploaded;
-  int bufferPosition; // bytes in imageBuff
-  int bufferSent;     // how many of those have been written to the socket
-  unsigned long lastUploadProgress = 0;
+  uint32_t photoId;       // tells the server which pieces belong together
+  uint32_t bytesUploaded; // confirmed by the server
+  uint32_t bufferStart;   // where in the photo imageBuff starts
+  uint32_t bufferLength;
+  uint32_t pieceSize;     // the most to send in one piece
+  uint32_t pieceLength;   // of the piece being sent, 0 between pieces
+  uint32_t pieceSent;     // how much of it has been written to the socket
+  uint32_t piecesResent;
+  unsigned long lastUploadProgress = 0; // when a write last sent something
+  unsigned long lastPieceConfirmed = 0;
+  unsigned long lastPieceFailure = 0;
   unsigned long lastContact = 0;
   uint32_t requests = 0;
   uint32_t failedRequests = 0;
-  uint32_t failedUploadsInARow = 0;
+  uint32_t failuresInARow = 0;
   uint32_t lastUploadUpdate = 0;
   uint32_t lastFocusCheck = 0;
   bool focusDone = false;
   bool wifiDisconnectLogged = false;
   bool waitingForFocus(uint32_t now);
   bool takePicture();
-  bool startUpload();
-  bool continueUpload();
-  void uploadFailed();
+  void startUpload();
+  void continueUpload();
+  bool fillBuffer();
+  bool startPiece();
+  void finishPiece();
+  void pieceFailed(const char* reason);
+  void uploadFailed(const char* reason);
   int waitForStatusCode(unsigned long timeoutMs);
 };
 #endif

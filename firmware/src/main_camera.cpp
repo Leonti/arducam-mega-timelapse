@@ -38,11 +38,12 @@
 #define NO_CONTACT_WIFI_RESTART_MS (3 * 60 * 1000)
 // ...and as a last resort, the board is, whether or not WiFi looks connected
 #define NO_CONTACT_REBOOT_MS (30 * 60 * 1000)
-// A bad connection can still let small messages through, which counts as contact, while every
-// photo fails. WiFi is restarted each time this many uploads in a row have failed...
-#define FAILED_UPLOADS_WIFI_RESTART 3
-// ...and the board is after this many
-#define FAILED_UPLOADS_REBOOT       9
+// MQTT can count as contact while photos don't get through. WiFi is restarted each time this many
+// attempts in a row to send a piece of a photo have failed, a minute or two; the upload carries
+// on afterwards...
+#define FAILURES_WIFI_RESTART 6
+// ...and the board is restarted after this many
+#define FAILURES_REBOOT       30
 
 WiFiClient wifiClient;
 // Plain HTTP to the local timelapse server, one connection per camera; separate from MQTT
@@ -263,6 +264,8 @@ unsigned long lastTemperatureReport = 0;
 unsigned long lastContact = 0;
 unsigned long lastWifiRestart = 0;
 unsigned int wifiRestarts = 0;
+// Whether WiFi power saving is off, for an upload
+bool radioAwake = false;
 
 void restartWifi() {
   unsigned long started = millis();
@@ -274,6 +277,8 @@ void restartWifi() {
   watchdogReset();
   wifiOff();
   initWiFi();
+  // initWiFi() turned power saving back on
+  radioAwake = false;
   watchdogReset();
   Serial.printf("Reconnect init took %lums\n", millis() - started);
 }
@@ -309,7 +314,7 @@ void checkNewFirmware() {
   }
   for (int i = 0; i < cameraCount; i++) {
     unsigned long contact = photoTakers[i]->lastServerContact();
-    if (contact != 0 && millis() - contact < 60 * 1000 && photoTakers[i]->consecutiveFailedUploads() == 0) {
+    if (contact != 0 && millis() - contact < 60 * 1000) {
       acceptFirmware();
     }
   }
@@ -318,30 +323,29 @@ void checkNewFirmware() {
 // Restarts WiFi, and later the board, if photos keep failing to upload
 void checkUploads() {
   // The number of failures in a row that WiFi is restarted at next
-  static uint32_t nextWifiRestart = FAILED_UPLOADS_WIFI_RESTART;
+  static uint32_t nextWifiRestart = FAILURES_WIFI_RESTART;
 
   uint32_t failures = 0;
   for (int i = 0; i < cameraCount; i++) {
-    failures = std::max(failures, photoTakers[i]->consecutiveFailedUploads());
+    failures = std::max(failures, photoTakers[i]->consecutiveFailures());
   }
   if (failures == 0) {
-    nextWifiRestart = FAILED_UPLOADS_WIFI_RESTART;
+    nextWifiRestart = FAILURES_WIFI_RESTART;
     return;
   }
-  // The other camera may be in the middle of a photo
-  if (failures < nextWifiRestart || isAnyCameraTakingPhoto()) {
+  if (failures < nextWifiRestart) {
     return;
   }
 
-  bool reboot = failures >= FAILED_UPLOADS_REBOOT;
-  snprintf(debug.debugBuffer, sizeof(debug.debugBuffer), "%lu uploads in a row failed, restarting %s",
+  bool reboot = failures >= FAILURES_REBOOT;
+  snprintf(debug.debugBuffer, sizeof(debug.debugBuffer), "%lu attempts in a row to send a photo failed, restarting %s",
            (unsigned long) failures, reboot ? "the board" : "WiFi");
   debug.debug(debug.debugBuffer);
   delay(500); // for the message to get out
   if (reboot) {
     restartBoard();
   }
-  nextWifiRestart = failures + FAILED_UPLOADS_WIFI_RESTART;
+  nextWifiRestart = failures + FAILURES_WIFI_RESTART;
   restartWifi();
 }
 
@@ -425,7 +429,6 @@ void loop() {
 
   // The radio only stays awake for uploads
   bool uploading = busyCamera != nullptr && busyCamera->isUploading();
-  static bool radioAwake = false;
   if (uploading != radioAwake) {
     radioAwake = uploading;
     wifiPowerSave(!uploading);
@@ -434,7 +437,7 @@ void loop() {
   // Without this, loop() runs back to back and keeps a CPU core at 100% even with nothing to
   // do. Asleep, the core idles until the next interrupt. MQTT and OTA packets wait in the
   // network stack until the next pass, and an OTA upload itself runs inside otaLoop().
-  // An upload sends one chunk per pass, so it doesn't wait.
+  // An upload sends a bit per pass, so it doesn't wait.
   if (!uploading) {
     delay(busyCamera != nullptr ? LOOP_BUSY_MS : LOOP_IDLE_MS);
   }

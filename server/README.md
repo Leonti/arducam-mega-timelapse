@@ -21,6 +21,15 @@ then update `cameraKey` and every camera's `data/key` file.
 - `PUT /upload/<cameraId>` (or `POST`): raw JPEG body. Saved to
   `$UPLOADS_DIR/<cameraId>/<year>/<month>/<day>/<hour>/<minute>.jpg` using the UTC time
   the upload started. Returns `201` with the relative path.
+- `PUT /upload/<cameraId>/<photoId>?offset=<bytes>&size=<bytes>`: one piece of a photo, up to
+  256 KB, so that a camera with weak WiFi doesn't have to start over. `photoId` is anything
+  that's different for each photo, `offset` is where the piece starts and `size` is the size of
+  the whole photo. Pieces are sent in order, and a piece that got no answer can be sent again.
+  - `200` with the number of bytes received so far: send the rest from there.
+  - `201` with the relative path: that was the last piece, and the photo is saved as above.
+  - `409` with the number of bytes received so far: the piece doesn't follow on from them.
+
+  Unfinished photos are kept in memory, one per camera, so restarting the server loses them.
 
 Camera IDs may only contain letters, digits, `-` and `_`.
 

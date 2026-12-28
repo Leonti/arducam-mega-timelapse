@@ -1,6 +1,7 @@
 mod auth;
 mod camera_key;
 mod config;
+mod partial;
 mod viewer;
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use anyhow::Context;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -22,12 +23,13 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{fs, io::AsyncWriteExt, net::TcpListener, sync::Semaphore};
 use tracing::{error, info, warn};
 
 use auth::Auth;
 use config::{CameraConfig, Config};
+use partial::{AddError, Added, PartialPhotos};
 
 /// A 5MP JPEG is ~1-5MB; anything far beyond that is not a photo.
 const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
@@ -36,6 +38,12 @@ const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
 /// half-open forever. Give up once no data has arrived for this long.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The cameras send at most 32 KB per piece.
+const MAX_PIECE_BYTES: usize = 256 * 1024;
+
+/// How long one piece may take. The camera gives up on it sooner.
+const PIECE_TIMEOUT: Duration = Duration::from_secs(60);
+
 const JPEG_START_OF_IMAGE: [u8; 2] = [0xFF, 0xD8];
 
 struct AppState {
@@ -43,6 +51,8 @@ struct AppState {
     uploads_dir: PathBuf,
     /// Camera ID -> interval slot of its last successful upload.
     last_upload_slot: Mutex<HashMap<String, i64>>,
+    /// Held while a finished photo is written to disk, so an async mutex.
+    partial_photos: tokio::sync::Mutex<PartialPhotos>,
     /// Limits how many thumbnails the viewer makes at once.
     thumbnail_permits: Semaphore,
     auth: Auth,
@@ -83,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
         config,
         uploads_dir,
         last_upload_slot: Mutex::new(HashMap::new()),
+        partial_photos: Default::default(),
         thumbnail_permits: Semaphore::new(
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         ),
@@ -115,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
     let cameras = Router::new()
         .route("/config/{camera_id}", get(get_config))
         .route("/upload/{camera_id}", put(upload).post(upload))
+        .route("/upload/{camera_id}/{photo_id}", put(upload_piece))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             camera_key::require_camera_key,
@@ -183,7 +195,7 @@ async fn upload(
 
     let started = Instant::now();
     let now = Utc::now();
-    let relative_path = format!("{camera_id}/{}", now.format("%Y/%m/%d/%H/%M.jpg"));
+    let relative_path = photo_path(&camera_id, now);
     let path = state.uploads_dir.join(&relative_path);
     let partial_path = path.with_extension("jpg.part");
 
@@ -199,12 +211,7 @@ async fn upload(
     };
     fs::rename(&partial_path, &path).await?;
 
-    let config = state.config.for_camera(&camera_id);
-    state
-        .last_upload_slot
-        .lock()
-        .unwrap()
-        .insert(camera_id.clone(), interval_slot(now, config));
+    record_upload(&state, &camera_id, now);
 
     let elapsed = started.elapsed();
     info!(
@@ -213,6 +220,113 @@ async fn upload(
         size as f64 / 1024.0 / elapsed.as_secs_f64()
     );
     Ok((StatusCode::CREATED, relative_path))
+}
+
+/// Where a photo is saved, relative to the uploads directory.
+fn photo_path(camera_id: &str, started: DateTime<Utc>) -> String {
+    format!("{camera_id}/{}", started.format("%Y/%m/%d/%H/%M.jpg"))
+}
+
+/// The photo counts for the slot its upload started in, even if it finished later.
+fn record_upload(state: &AppState, camera_id: &str, started: DateTime<Utc>) {
+    let slot = interval_slot(started, state.config.for_camera(camera_id));
+    state
+        .last_upload_slot
+        .lock()
+        .unwrap()
+        .insert(camera_id.to_string(), slot);
+}
+
+#[derive(Deserialize)]
+struct PieceQuery {
+    /// Where in the photo the piece starts.
+    offset: usize,
+    /// The size of the whole photo.
+    size: usize,
+}
+
+/// Receives a photo in pieces. Answers 200 with how much of the photo has arrived, or 201 with
+/// its path once it's complete. The camera sends a piece again if it gets no answer.
+async fn upload_piece(
+    State(state): State<Arc<AppState>>,
+    Path((camera_id, photo_id)): Path<(String, String)>,
+    Query(PieceQuery { offset, size }): Query<PieceQuery>,
+    body: Body,
+) -> Result<(StatusCode, String), AppError> {
+    validate_camera_id(&camera_id)?;
+    if photo_id.len() > 64 {
+        return Err(AppError::new(StatusCode::BAD_REQUEST, "invalid photo id"));
+    }
+    if size as u64 > MAX_UPLOAD_BYTES {
+        return Err(AppError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("upload exceeds {MAX_UPLOAD_BYTES} bytes"),
+        ));
+    }
+
+    let now = Utc::now();
+    let read = axum::body::to_bytes(body, MAX_PIECE_BYTES);
+    let piece = match tokio::time::timeout(PIECE_TIMEOUT, read).await {
+        Ok(Ok(piece)) => piece,
+        Ok(Err(err)) => {
+            return Err(AppError::new(
+                StatusCode::BAD_REQUEST,
+                format!("{camera_id}: failed to read the piece at {offset}: {err}"),
+            ));
+        }
+        Err(_) => {
+            return Err(AppError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                format!("{camera_id}: the piece at {offset} took over {PIECE_TIMEOUT:?}"),
+            ));
+        }
+    };
+    if piece.is_empty() {
+        return Err(AppError::new(StatusCode::BAD_REQUEST, "empty body"));
+    }
+    if offset == 0 && !piece.starts_with(&JPEG_START_OF_IMAGE) {
+        return Err(AppError::new(StatusCode::BAD_REQUEST, "not a JPEG"));
+    }
+
+    let mut photos = state.partial_photos.lock().await;
+    let photo = match photos.add(&camera_id, &photo_id, size, offset, &piece, now) {
+        Ok(Added::Received(received)) => return Ok((StatusCode::OK, received.to_string())),
+        Ok(Added::AlreadySaved(path)) => return Ok((StatusCode::CREATED, path)),
+        Ok(Added::Complete(photo)) => photo,
+        Err(AddError::Gap(received)) => {
+            return Err(AppError::new(StatusCode::CONFLICT, received.to_string()));
+        }
+        Err(AddError::WrongSize) => {
+            return Err(AppError::new(StatusCode::BAD_REQUEST, "wrong size"));
+        }
+    };
+
+    let relative_path = photo_path(&camera_id, photo.started);
+    if let Err(err) = write_photo(&state.uploads_dir.join(&relative_path), &photo.data).await {
+        photos.failed(&camera_id);
+        return Err(err.into());
+    }
+    photos.saved(&camera_id, relative_path.clone());
+    drop(photos);
+    record_upload(&state, &camera_id, photo.started);
+
+    let elapsed = photo.started_instant.elapsed().as_secs_f64();
+    info!(
+        "saved {relative_path} ({size} bytes in {elapsed:.1}s, {:.0} KB/s, {} pieces)",
+        size as f64 / 1024.0 / elapsed,
+        photo.pieces
+    );
+    Ok((StatusCode::CREATED, relative_path))
+}
+
+async fn write_photo(path: &FsPath, data: &[u8]) -> std::io::Result<()> {
+    fs::create_dir_all(path.parent().expect("upload path has a parent")).await?;
+    let partial_path = path.with_extension("jpg.part");
+    if let Err(err) = fs::write(&partial_path, data).await {
+        let _ = fs::remove_file(&partial_path).await;
+        return Err(err);
+    }
+    fs::rename(&partial_path, path).await
 }
 
 async fn write_body(path: &FsPath, body: Body) -> Result<u64, AppError> {
