@@ -60,6 +60,10 @@ uint32_t PhotoTaker::failedRequestCount() {
   return failedRequests;
 }
 
+uint32_t PhotoTaker::consecutiveFailedUploads() {
+  return failedUploadsInARow;
+}
+
 // Starts the reset that every photo begins with, without the library's reset(), which waits
 // for the camera to finish it with no timeout. With no camera there, it goes nowhere.
 void PhotoTaker::startCameraReset() {
@@ -334,6 +338,7 @@ bool PhotoTaker::startUpload() {
   watchdogReset();
   if (result != HTTP_SUCCESS) {
     failedRequests++;
+    failedUploadsInARow++;
     log("Failed to connect to upload server: %d, WiFi signal %ddBm", result, (int) WiFi.RSSI());
     httpClient->stop();
     state = IDLE;
@@ -356,6 +361,7 @@ bool PhotoTaker::startUpload() {
 // Gives up on the photo. The server still has it as due, so it's retaken on the next poll.
 void PhotoTaker::uploadFailed() {
   failedRequests++;
+  failedUploadsInARow++;
   log("Upload failed after %" PRIu32 " bytes out of %" PRIu32 ", WiFi signal %ddBm",
       bytesUploaded, pictureLength, (int) WiFi.RSSI());
   httpClient->stop();
@@ -419,6 +425,13 @@ bool PhotoTaker::continueUpload() {
     String response = httpClient->responseBody();
     watchdogReset();
     httpClient->stop();
+
+    if (statusCode >= 200 && statusCode < 300) {
+      failedUploadsInARow = 0;
+    } else if (statusCode == 408) {
+      // The server gave up waiting for the photo. Other errors aren't about the connection.
+      failedUploadsInARow++;
+    }
 
     log("Status code after upload %d\n", statusCode);
     log("Upload response '%s'\n", response.c_str());

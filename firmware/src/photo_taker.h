@@ -95,6 +95,8 @@ public:
   // Requests to the server since boot, and how many of them got no answer
   uint32_t requestCount();
   uint32_t failedRequestCount();
+  // Failed uploads since the last one that worked
+  uint32_t consecutiveFailedUploads();
 
 private:
   char cameraId[20] = "";
@@ -134,6 +136,7 @@ private:
   unsigned long lastContact = 0;
   uint32_t requests = 0;
   uint32_t failedRequests = 0;
+  uint32_t failedUploadsInARow = 0;
   uint32_t lastUploadUpdate = 0;
   uint32_t lastFocusCheck = 0;
   bool focusDone = false;

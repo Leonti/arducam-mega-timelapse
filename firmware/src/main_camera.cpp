@@ -32,6 +32,11 @@
 #define NO_CONTACT_WIFI_RESTART_MS (3 * 60 * 1000)
 // ...and as a last resort, the board is, whether or not WiFi looks connected
 #define NO_CONTACT_REBOOT_MS (30 * 60 * 1000)
+// A bad connection can still let small messages through, which counts as contact, while every
+// photo fails. WiFi is restarted each time this many uploads in a row have failed...
+#define FAILED_UPLOADS_WIFI_RESTART 3
+// ...and the board is after this many
+#define FAILED_UPLOADS_REBOOT       9
 
 WiFiClient wifiClient;
 // Plain HTTP to the local timelapse server, one connection per camera; separate from MQTT
@@ -289,6 +294,36 @@ void checkContact() {
   }
 }
 
+// Restarts WiFi, and later the board, if photos keep failing to upload
+void checkUploads() {
+  // The number of failures in a row that WiFi is restarted at next
+  static uint32_t nextWifiRestart = FAILED_UPLOADS_WIFI_RESTART;
+
+  uint32_t failures = 0;
+  for (int i = 0; i < cameraCount; i++) {
+    failures = std::max(failures, photoTakers[i]->consecutiveFailedUploads());
+  }
+  if (failures == 0) {
+    nextWifiRestart = FAILED_UPLOADS_WIFI_RESTART;
+    return;
+  }
+  // The other camera may be in the middle of a photo
+  if (failures < nextWifiRestart || isAnyCameraTakingPhoto()) {
+    return;
+  }
+
+  bool reboot = failures >= FAILED_UPLOADS_REBOOT;
+  snprintf(debug.debugBuffer, sizeof(debug.debugBuffer), "%lu uploads in a row failed, restarting %s",
+           (unsigned long) failures, reboot ? "the board" : "WiFi");
+  debug.debug(debug.debugBuffer);
+  delay(500); // for the message to get out
+  if (reboot) {
+    restartBoard();
+  }
+  nextWifiRestart = failures + FAILED_UPLOADS_WIFI_RESTART;
+  restartWifi();
+}
+
 // Totals since boot, so nothing is lost if some reports don't get through
 void reportStatus() {
   uint32_t requests = 0;
@@ -330,6 +365,7 @@ void loop() {
       otaStart();
     }
     checkContact();
+    checkUploads();
   }
 
   if (now - lastMqttStatusCheck > 5000) {

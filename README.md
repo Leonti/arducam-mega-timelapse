@@ -250,6 +250,9 @@ What the firmware does when the connection is bad:
 - **Reconnecting:** WiFi is restarted after 2 minutes without a connection. It's also restarted
   when it looks connected but neither the timelapse server nor the MQTT broker has been
   reached for 3 minutes. After 30 minutes of that, connected or not, the board reboots.
+- **Failing uploads:** a bad connection can let small messages through while every photo fails.
+  WiFi is restarted after 3 failed uploads in a row, and again after 6. After 9 the board
+  reboots.
 
 Every 5 minutes the board logs its signal strength, failed server requests, WiFi restarts and
 uptime over MQTT, all counted since it booted. The signal is also in the "Booted" message and
